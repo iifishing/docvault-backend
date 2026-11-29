@@ -32,6 +32,12 @@
             <artifactId>storage-plugin-rustfs</artifactId>
         </dependency>
 
+        <!-- MinIO S3兼容对象存储插件 -->
+        <dependency>
+            <groupId>com.xddcodec.fs</groupId>
+            <artifactId>storage-plugin-minio</artifactId>
+        </dependency>
+
         <!-- 华为云OBS插件（可选，根据需要添加） -->
         <dependency>
             <groupId>com.xddcodec.fs</groupId>

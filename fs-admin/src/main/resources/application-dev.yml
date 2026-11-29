@@ -1,9 +1,9 @@
 spring:
   datasource:
     type: com.zaxxer.hikari.HikariDataSource
-    url: jdbc:mysql://127.0.0.1:3306/free-fs?useUnicode=true&characterEncoding=utf8&zeroDateTimeBehavior=convertToNull&useSSL=true&serverTimezone=GMT%2B8&autoReconnect=true&rewriteBatchedStatements=true
-    username: root
-    password: root
+    url: jdbc:mysql://${MYSQL_HOST:127.0.0.1}:${MYSQL_PORT:13306}/${MYSQL_DB:free_fs}?useUnicode=true&characterEncoding=utf8&zeroDateTimeBehavior=convertToNull&useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=GMT%2B8&autoReconnect=true&rewriteBatchedStatements=true
+    username: ${MYSQL_USER:root}
+    password: ${MYSQL_PASSWORD:docvault123}
     driver-class-name: com.mysql.cj.jdbc.Driver
     # postgresql数据库配置
 #    url: jdbc:postgresql://127.0.0.1:5432/free-fs?useUnicode=true&characterEncoding=utf8&useSSL=true&autoReconnect=true&reWriteBatchedInserts=true&stringtype=unspecified
@@ -30,9 +30,9 @@ spring:
       keepaliveTime: 30000
   data:
     redis:
-      host: 127.0.0.1
-      port: 6379
-      password: 123456
+      host: ${REDIS_HOST:127.0.0.1}
+      port: ${REDIS_PORT:16379}
+      password: ${REDIS_PASSWORD:docvault123}
       database: 0
       # 连接超时时间
       timeout: 10s
@@ -74,7 +74,7 @@ fs:
     # 缓冲区大小（字节），默认8KB
     buffer-size: 8192
     office:
-      enabled: true
+      enabled: ${FS_OFFICE_ENABLED:false}
       #LibreOffice 安装路径
       # Linux: /usr/lib/libreoffice
       # Windows: C:/Program Files/LibreOffice
@@ -88,8 +88,17 @@ fs:
   # 本地存储配置（默认）
   storage:
     local:
-      base-path: D:/insentek/upload
+      base-path: ${FS_LOCAL_STORAGE_PATH:${java.io.tmpdir}/docvault-upload}
       base-url: http://localhost:8080/files
+
+docvault:
+  nacos:
+    enabled: ${DOCVAULT_NACOS_ENABLED:true}
+    server-addr: ${DOCVAULT_NACOS_ADDR:127.0.0.1:18848}
+    namespace: ${DOCVAULT_NACOS_NAMESPACE:}
+    data-id: ${DOCVAULT_NACOS_DATA_ID:docvault-governance.yaml}
+    group: ${DOCVAULT_NACOS_GROUP:DOCVAULT_GROUP}
+    seed-default-if-absent: true
 
 mybatis-flex:
   # sql审计

@@ -40,6 +40,7 @@
         <commons-compress.version>1.28.0</commons-compress.version>
         <!--        <xz.version>1.11</xz.version>-->
         <sevenzipjbinding.version>23.01-2.2</sevenzipjbinding.version>
+        <nacos-client.version>2.4.3</nacos-client.version>
     </properties>
 
     <!-- 依赖声明-->
@@ -127,6 +128,11 @@
             </dependency>
             <dependency>
                 <groupId>com.xddcodec.fs</groupId>
+                <artifactId>fs-nacos</artifactId>
+                <version>${revision}</version>
+            </dependency>
+            <dependency>
+                <groupId>com.xddcodec.fs</groupId>
                 <artifactId>fs-preview</artifactId>
                 <version>${revision}</version>
             </dependency>
@@ -157,8 +163,19 @@
             </dependency>
             <dependency>
                 <groupId>com.xddcodec.fs</groupId>
+                <artifactId>storage-plugin-minio</artifactId>
+                <version>${revision}</version>
+            </dependency>
+            <dependency>
+                <groupId>com.xddcodec.fs</groupId>
                 <artifactId>storage-plugin-obs</artifactId>
                 <version>${revision}</version>
+            </dependency>
+            <!-- Nacos Config Client -->
+            <dependency>
+                <groupId>com.alibaba.nacos</groupId>
+                <artifactId>nacos-client</artifactId>
+                <version>${nacos-client.version}</version>
             </dependency>
             <!-- ORM  -->
             <dependency>

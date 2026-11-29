@@ -24,5 +24,6 @@
         <module>fs-swagger</module>
         <module>fs-storage-plugin</module>
         <module>fs-sse</module>
+        <module>fs-nacos</module>
     </modules>
 </project>
