@@ -1,10 +1,17 @@
 package com.xddcodec.fs.framework.redis;
 
+import org.redisson.Redisson;
+import org.redisson.api.RedissonClient;
+import org.redisson.config.Config;
+import org.redisson.config.SingleServerConfig;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.cache.CacheManager;
 import org.springframework.cache.annotation.EnableCaching;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.context.annotation.Primary;
+import org.springframework.core.env.Environment;
 import org.springframework.data.redis.cache.RedisCacheConfiguration;
 import org.springframework.data.redis.cache.RedisCacheManager;
 import org.springframework.data.redis.connection.RedisConnectionFactory;
@@ -25,12 +32,6 @@ public class RedisAutoConfigure {
                 .build();
     }
 
-    /**
-     * redisTemplate相关配置
-     *
-     * @param factory Redis连接工厂类
-     * @return 返回配置项对象
-     */
     @Bean
     @Primary
     public RedisTemplate<String, Object> redisTemplate(RedisConnectionFactory factory) {
@@ -55,11 +56,40 @@ public class RedisAutoConfigure {
                         .fromSerializer(new StringRedisSerializer()))
                 .serializeValuesWith(RedisSerializationContext.SerializationPair
                         .fromSerializer(serializer))
-                .disableCachingNullValues()  // 不缓存 null 值
-                .computePrefixWith(cacheName -> cacheName + ":");  // key 前缀
+                .disableCachingNullValues()
+                .computePrefixWith(cacheName -> cacheName + ":");
 
         return RedisCacheManager.builder(connectionFactory)
                 .cacheDefaults(config)
                 .build();
+    }
+
+    /**
+     * Spring Boot 4.x compatible RedissonClient bean providing Watchdog RLock and RBloomFilter
+     * without conflicting with Lettuce RedisConnectionFactory auto-configuration.
+     */
+    @Bean(destroyMethod = "shutdown")
+    @ConditionalOnMissingBean(RedissonClient.class)
+    @ConditionalOnProperty(prefix = "docvault.redisson", name = "enabled", havingValue = "true", matchIfMissing = true)
+    public RedissonClient redissonClient(Environment env) {
+        String host = env.getProperty("spring.data.redis.host", "127.0.0.1");
+        int port = env.getProperty("spring.data.redis.port", Integer.class, 6379);
+        String password = env.getProperty("spring.data.redis.password", "");
+        int database = env.getProperty("spring.data.redis.database", Integer.class, 0);
+        boolean ssl = env.getProperty("spring.data.redis.ssl.enabled", Boolean.class, false);
+
+        Config config = new Config();
+        String scheme = ssl ? "rediss://" : "redis://";
+        SingleServerConfig single = config.useSingleServer()
+                .setAddress(scheme + host + ":" + port)
+                .setDatabase(database)
+                .setConnectionMinimumIdleSize(4)
+                .setConnectionPoolSize(32)
+                .setConnectTimeout(10_000)
+                .setTimeout(10_000);
+        if (password != null && !password.isBlank()) {
+            single.setPassword(password);
+        }
+        return Redisson.create(config);
     }
 }

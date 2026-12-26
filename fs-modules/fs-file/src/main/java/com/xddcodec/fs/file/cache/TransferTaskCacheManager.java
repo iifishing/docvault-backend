@@ -3,329 +3,378 @@ package com.xddcodec.fs.file.cache;
 import com.xddcodec.fs.file.domain.FileTransferTask;
 import com.xddcodec.fs.file.enums.TransferTaskStatus;
 import com.xddcodec.fs.framework.redis.repository.RedisRepository;
-import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.redisson.api.RLock;
+import org.redisson.api.RedissonClient;
+import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.core.io.ClassPathResource;
+import org.springframework.data.redis.core.RedisCallback;
+import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.data.redis.core.script.DefaultRedisScript;
+import org.springframework.scripting.support.ResourceScriptSource;
 import org.springframework.stereotype.Component;
 
+import java.nio.charset.StandardCharsets;
 import java.time.LocalDateTime;
 import java.util.*;
+import java.util.concurrent.TimeUnit;
 
 /**
- * 上传任务 Redis 缓存管理器
+ * Redis transfer state & progress manager backed by single-RTT Bitmap + Hash + Lua scripts
+ * and Redisson Watchdog distributed merge locks.
  */
 @Slf4j
 @Component
-@RequiredArgsConstructor
 public class TransferTaskCacheManager {
 
+    public static final String TASK_PREFIX = "transfer:task:";
+    public static final String UPLOAD_BITMAP_PREFIX = "docvault:transfer:bitmap:up:";
+    public static final String UPLOAD_ETAGS_PREFIX = "docvault:transfer:etags:";
+    public static final String DOWNLOAD_BITMAP_PREFIX = "docvault:transfer:bitmap:down:";
+    public static final String BYTES_PREFIX = "docvault:transfer:bytes:";
+    public static final String START_TIME_PREFIX = "docvault:transfer:startTime:";
+    public static final String MERGE_LOCK_PREFIX = "docvault:transfer:lock:merge:";
+    public static final long TASK_EXPIRE_DAYS = 7L * 24 * 60 * 60;
+
+    public record UploadChunkRecordResult(
+            boolean newlyRecorded,
+            int uploadedChunks,
+            long totalBytes,
+            boolean shouldTriggerMerge
+    ) {
+    }
+
+    public record DownloadChunkRecordResult(
+            boolean newlyRecorded,
+            int downloadedChunks,
+            long totalBytes,
+            boolean completed
+    ) {
+    }
+
     private final RedisRepository redisRepository;
-    private static final String TASK_PREFIX = "transfer:task:";
-    private static final String CHUNKS_PREFIX = "transfer:chunks:";
-    private static final String BYTES_PREFIX = "transfer:bytes:";
-    private static final String START_TIME_PREFIX = "transfer:startTime:";
-    private static final String MERGE_LOCK_PREFIX = "transfer:lock:merge:";
-    private static final long TASK_EXPIRE_DAYS = 7 * 24 * 60 * 60;
+    private final StringRedisTemplate stringRedisTemplate;
+    private final ObjectProvider<RedissonClient> redissonClientProvider;
+
+    @SuppressWarnings("rawtypes")
+    private final DefaultRedisScript<List> uploadChunkScript;
+
+    @SuppressWarnings("rawtypes")
+    private final DefaultRedisScript<List> downloadChunkScript;
+
+    public TransferTaskCacheManager(
+            RedisRepository redisRepository,
+            StringRedisTemplate stringRedisTemplate,
+            ObjectProvider<RedissonClient> redissonClientProvider
+    ) {
+        this.redisRepository = redisRepository;
+        this.stringRedisTemplate = stringRedisTemplate;
+        this.redissonClientProvider = redissonClientProvider;
+
+        this.uploadChunkScript = new DefaultRedisScript<>();
+        this.uploadChunkScript.setScriptSource(new ResourceScriptSource(new ClassPathResource("lua/record_upload_chunk.lua")));
+        this.uploadChunkScript.setResultType(List.class);
+
+        this.downloadChunkScript = new DefaultRedisScript<>();
+        this.downloadChunkScript.setScriptSource(new ResourceScriptSource(new ClassPathResource("lua/record_download_chunk.lua")));
+        this.downloadChunkScript.setResultType(List.class);
+    }
 
     /**
-     * 缓存任务 - 直接存储对象
+     * Atomically records an uploaded chunk in 1 Redis RTT via {@code record_upload_chunk.lua}.
+     * Guarantees idempotent byte accumulation under concurrent retries and emits {@code shouldTriggerMerge = true}
+     * to at most one caller when the final bit transitions from 0 to 1.
      */
+    public UploadChunkRecordResult recordUploadChunkAtomically(
+            String taskId,
+            int chunkIndex,
+            String etag,
+            long chunkBytes,
+            int totalChunks
+    ) {
+        List<String> keys = List.of(
+                UPLOAD_BITMAP_PREFIX + taskId,
+                UPLOAD_ETAGS_PREFIX + taskId,
+                BYTES_PREFIX + taskId
+        );
+        List<?> raw = stringRedisTemplate.execute(
+                uploadChunkScript,
+                keys,
+                String.valueOf(chunkIndex),
+                etag,
+                String.valueOf(chunkBytes),
+                String.valueOf(TASK_EXPIRE_DAYS),
+                String.valueOf(totalChunks)
+        );
+        if (raw == null || raw.size() < 4) {
+            throw new IllegalStateException("Unexpected null/short response from record_upload_chunk.lua for taskId=" + taskId);
+        }
+        boolean isNew = toLong(raw.get(0)) == 1L;
+        int uploadedCount = (int) toLong(raw.get(1));
+        long totalBytes = toLong(raw.get(2));
+        boolean triggerMerge = toLong(raw.get(3)) == 1L;
+        return new UploadChunkRecordResult(isNew, uploadedCount, totalBytes, triggerMerge);
+    }
+
+    /**
+     * Atomically records a downloaded chunk in 1 Redis RTT via {@code record_download_chunk.lua},
+     * replacing the legacy Java-serialized Set with a compact Bitmap.
+     */
+    public DownloadChunkRecordResult recordDownloadChunkAtomically(
+            String taskId,
+            int chunkIndex,
+            long chunkBytes,
+            int totalChunks
+    ) {
+        List<String> keys = List.of(
+                DOWNLOAD_BITMAP_PREFIX + taskId,
+                BYTES_PREFIX + taskId
+        );
+        List<?> raw = stringRedisTemplate.execute(
+                downloadChunkScript,
+                keys,
+                String.valueOf(chunkIndex),
+                String.valueOf(chunkBytes),
+                String.valueOf(TASK_EXPIRE_DAYS),
+                String.valueOf(totalChunks)
+        );
+        if (raw == null || raw.size() < 4) {
+            throw new IllegalStateException("Unexpected null/short response from record_download_chunk.lua for taskId=" + taskId);
+        }
+        boolean isNew = toLong(raw.get(0)) == 1L;
+        int downloadedCount = (int) toLong(raw.get(1));
+        long totalBytes = toLong(raw.get(2));
+        boolean completed = toLong(raw.get(3)) == 1L;
+        return new DownloadChunkRecordResult(isNew, downloadedCount, totalBytes, completed);
+    }
+
+    /**
+     * Obtains a thread-bound Redisson Watchdog distributed lock for chunk merge mutual exclusion.
+     */
+    public RLock getMergeLock(String taskId) {
+        RedissonClient redisson = redissonClientProvider.getIfAvailable();
+        if (redisson == null) {
+            throw new IllegalStateException("RedissonClient is required for merge lock acquisition");
+        }
+        return redisson.getLock(MERGE_LOCK_PREFIX + taskId);
+    }
+
     public void cacheTask(FileTransferTask task) {
         if (task == null || task.getTaskId() == null) {
             log.warn("缓存任务参数无效");
             return;
         }
-        // 从 Redis Set 获取真实分片数
         Integer realCount = getTransferredChunks(task.getTaskId());
-        task.setUploadedChunks(realCount);  // 复用字段
+        task.setUploadedChunks(realCount);
         task.setUpdatedAt(LocalDateTime.now());
         String key = TASK_PREFIX + task.getTaskId();
         redisRepository.setExpire(key, task, TASK_EXPIRE_DAYS);
-        log.debug("缓存任务: taskId={}, type={}, transferredChunks={}",
-                task.getTaskId(), task.getTaskType(), realCount);
     }
 
-    /**
-     * 从缓存获取任务 - 直接获取对象
-     */
     public FileTransferTask getTaskFromCache(String taskId) {
         String key = TASK_PREFIX + taskId;
         Object obj = redisRepository.get(key);
-        if (obj == null) {
-            log.debug("缓存中不存在任务: taskId={}", taskId);
-            return null;
+        if (obj instanceof FileTransferTask task) {
+            return task;
         }
-        if (obj instanceof FileTransferTask) {
-            log.debug("从缓存获取任务: taskId={}", taskId);
-            return (FileTransferTask) obj;
-        }
-        log.warn("缓存数据类型错误: taskId={}, type={}", taskId, obj.getClass().getName());
         return null;
     }
 
-    /**
-     * 获取已传输分片数（上传下载通用）
-     */
     public Integer getTransferredChunks(String taskId) {
-        String key = CHUNKS_PREFIX + taskId;
-        Long size = redisRepository.hSize(key);
-        return size != null ? size.intValue() : 0;
+        byte[] rawKey = (UPLOAD_BITMAP_PREFIX + taskId).getBytes(StandardCharsets.UTF_8);
+        Long count = stringRedisTemplate.execute((RedisCallback<Long>) conn -> conn.stringCommands().bitCount(rawKey));
+        return count != null ? count.intValue() : 0;
     }
 
-    /**
-     * 记录已传输的分片（上传下载通用）
-     */
+    public Integer getDownloadedChunkCount(String taskId) {
+        byte[] rawKey = (DOWNLOAD_BITMAP_PREFIX + taskId).getBytes(StandardCharsets.UTF_8);
+        Long count = stringRedisTemplate.execute((RedisCallback<Long>) conn -> conn.stringCommands().bitCount(rawKey));
+        return count != null ? count.intValue() : 0;
+    }
+
     public void addTransferredChunk(String taskId, Integer chunkIndex, String etag) {
-        String key = CHUNKS_PREFIX + taskId;
-        redisRepository.hset(key, String.valueOf(chunkIndex), etag);
-        redisRepository.expire(key, TASK_EXPIRE_DAYS);
-        log.debug("保存分片ETag: taskId={}, chunkIndex={}, etag={}", taskId, chunkIndex, etag);
+        String bitmapKey = UPLOAD_BITMAP_PREFIX + taskId;
+        String etagKey = UPLOAD_ETAGS_PREFIX + taskId;
+        stringRedisTemplate.opsForValue().setBit(bitmapKey, chunkIndex, true);
+        stringRedisTemplate.opsForHash().put(etagKey, String.valueOf(chunkIndex), etag);
+        stringRedisTemplate.expire(bitmapKey, TASK_EXPIRE_DAYS, TimeUnit.SECONDS);
+        stringRedisTemplate.expire(etagKey, TASK_EXPIRE_DAYS, TimeUnit.SECONDS);
     }
 
-    /**
-     * 获取所有分片的 ETag（按分片号排序）
-     */
     public Map<Integer, String> getTransferredChunkList(String taskId) {
-        String key = CHUNKS_PREFIX + taskId;
-        Map<Object, Object> entries = redisRepository.hmget(key);
-
-        if (entries == null || entries.isEmpty()) {
-            log.warn("未找到任务的ETag记录: taskId={}", taskId);
+        String key = UPLOAD_ETAGS_PREFIX + taskId;
+        Map<Object, Object> entries = stringRedisTemplate.opsForHash().entries(key);
+        if (entries.isEmpty()) {
             return Collections.emptyMap();
         }
-
-        Map<Integer, String> result = new TreeMap<>(); // 使用 TreeMap 自动排序
+        Map<Integer, String> result = new TreeMap<>();
         for (Map.Entry<Object, Object> entry : entries.entrySet()) {
             try {
                 Integer chunkIndex = Integer.parseInt(entry.getKey().toString());
-                String etag = entry.getValue().toString();
-                result.put(chunkIndex, etag);
+                result.put(chunkIndex, entry.getValue().toString());
             } catch (NumberFormatException e) {
                 log.error("解析分片索引失败: key={}", entry.getKey(), e);
             }
         }
-
-        log.debug("获取任务所有ETag: taskId={}, count={}", taskId, result.size());
         return result;
     }
 
+    public Set<Integer> getUploadedChunkIndices(String taskId) {
+        return readBitmapIndices(UPLOAD_BITMAP_PREFIX + taskId);
+    }
+
+    public Set<Integer> getDownloadedChunkIndices(String taskId) {
+        return readBitmapIndices(DOWNLOAD_BITMAP_PREFIX + taskId);
+    }
+
+    private Set<Integer> readBitmapIndices(String bitmapKey) {
+        byte[] rawKey = bitmapKey.getBytes(StandardCharsets.UTF_8);
+        byte[] rawBytes = stringRedisTemplate.execute((RedisCallback<byte[]>) conn -> conn.stringCommands().get(rawKey));
+        return extractSetBitIndices(rawBytes);
+    }
+
     /**
-     * 检查分片是否已传输（上传下载通用）
+     * Decodes all 1-bit offsets from a raw Redis bitmap byte array (big-endian bit ordering per byte).
      */
+    public static Set<Integer> extractSetBitIndices(byte[] rawBytes) {
+        if (rawBytes == null || rawBytes.length == 0) {
+            return Collections.emptySet();
+        }
+        Set<Integer> indices = new LinkedHashSet<>();
+        for (int byteIdx = 0; byteIdx < rawBytes.length; byteIdx++) {
+            int b = rawBytes[byteIdx] & 0xFF;
+            if (b == 0) {
+                continue;
+            }
+            int baseOffset = byteIdx << 3;
+            for (int bit = 0; bit < 8; bit++) {
+                if ((b & (0x80 >>> bit)) != 0) {
+                    indices.add(baseOffset + bit);
+                }
+            }
+        }
+        return indices;
+    }
+
     public boolean isChunkTransferred(String taskId, Integer chunkIndex) {
-        String key = CHUNKS_PREFIX + taskId;
-        return redisRepository.hHasKey(key, String.valueOf(chunkIndex));
+        Boolean bit = stringRedisTemplate.opsForValue().getBit(UPLOAD_BITMAP_PREFIX + taskId, chunkIndex);
+        return Boolean.TRUE.equals(bit);
     }
 
-    /**
-     * 检查是否所有分片都已传输（上传下载通用）
-     */
+    public boolean isDownloadChunkTransferred(String taskId, Integer chunkIndex) {
+        Boolean bit = stringRedisTemplate.opsForValue().getBit(DOWNLOAD_BITMAP_PREFIX + taskId, chunkIndex);
+        return Boolean.TRUE.equals(bit);
+    }
+
     public boolean isAllChunksTransferred(String taskId, Integer totalChunks) {
-        Integer transferredCount = getTransferredChunks(taskId);
-        boolean allTransferred = transferredCount.equals(totalChunks);
-        log.debug("检查分片是否全部传输: taskId={}, transferred={}, total={}, result={}",
-                taskId, transferredCount, totalChunks, allTransferred);
-        return allTransferred;
+        return Objects.equals(getTransferredChunks(taskId), totalChunks);
     }
 
-    /**
-     * 记录传输字节数（上传下载通用）
-     */
     public void recordTransferredBytes(String taskId, long bytes) {
         String key = BYTES_PREFIX + taskId;
-        redisRepository.incr(key, bytes);
-        redisRepository.expire(key, TASK_EXPIRE_DAYS);
+        stringRedisTemplate.opsForValue().increment(key, bytes);
+        stringRedisTemplate.expire(key, TASK_EXPIRE_DAYS, TimeUnit.SECONDS);
     }
 
-    /**
-     * 获取已传输字节数（上传下载通用）
-     */
     public long getTransferredBytes(String taskId) {
-        String key = BYTES_PREFIX + taskId;
-        Object value = redisRepository.get(key);
-        return value != null ? Long.parseLong(value.toString()) : 0;
+        String value = stringRedisTemplate.opsForValue().get(BYTES_PREFIX + taskId);
+        if (value == null || value.isBlank()) {
+            return 0L;
+        }
+        try {
+            return Long.parseLong(value.trim());
+        } catch (NumberFormatException ex) {
+            return 0L;
+        }
     }
 
-    /**
-     * 记录任务开始时间
-     */
     public void recordStartTime(String taskId) {
         String key = START_TIME_PREFIX + taskId;
-        redisRepository.setExpire(key, System.currentTimeMillis(), TASK_EXPIRE_DAYS);
+        stringRedisTemplate.opsForValue().set(key, String.valueOf(System.currentTimeMillis()), TASK_EXPIRE_DAYS, TimeUnit.SECONDS);
     }
 
-    /**
-     * 获取任务开始时间
-     */
     public Long getStartTime(String taskId) {
-        String key = START_TIME_PREFIX + taskId;
-        Object value = redisRepository.get(key);
-        return value != null ? Long.parseLong(value.toString()) : null;
+        String value = stringRedisTemplate.opsForValue().get(START_TIME_PREFIX + taskId);
+        if (value == null || value.isBlank()) {
+            return null;
+        }
+        try {
+            return Long.parseLong(value.trim());
+        } catch (NumberFormatException ex) {
+            return null;
+        }
     }
 
-    /**
-     * 更新任务状态
-     */
     public void updateTaskStatus(String taskId, TransferTaskStatus status) {
         FileTransferTask task = getTaskFromCache(taskId);
         if (task != null) {
             task.setStatus(status);
             task.setUpdatedAt(LocalDateTime.now());
-            // 同步真实分片数
-            Integer realCount = getTransferredChunks(taskId);
-            task.setUploadedChunks(realCount);
+            task.setUploadedChunks(getTransferredChunks(taskId));
             cacheTask(task);
-
-            log.debug("更新任务状态: taskId={}, type={}, status={}, transferredChunks={}", taskId, task.getTaskType(), status, realCount);
         }
     }
 
-    /**
-     * 更新任务完成时间
-     */
     public void updateTaskCompleteTime(String taskId, LocalDateTime completeTime) {
         FileTransferTask task = getTaskFromCache(taskId);
         if (task != null) {
             task.setCompleteTime(completeTime);
             task.setStatus(TransferTaskStatus.completed);
             task.setUpdatedAt(LocalDateTime.now());
-            // 最终同步
-            Integer realCount = getTransferredChunks(taskId);
-            task.setUploadedChunks(realCount);
+            task.setUploadedChunks(getTransferredChunks(taskId));
             cacheTask(task);
-
-            log.info("任务完成: taskId={}, type={}, transferredChunks={}",
-                    taskId, task.getTaskType(), realCount);
         }
     }
 
-    /**
-     * 清理任务缓存
-     */
     public void cleanTask(String taskId) {
-        redisRepository.del(
-                TASK_PREFIX + taskId,
-                CHUNKS_PREFIX + taskId,
+        redisRepository.del(TASK_PREFIX + taskId);
+        stringRedisTemplate.delete(List.of(
+                UPLOAD_BITMAP_PREFIX + taskId,
+                UPLOAD_ETAGS_PREFIX + taskId,
+                DOWNLOAD_BITMAP_PREFIX + taskId,
                 BYTES_PREFIX + taskId,
-                START_TIME_PREFIX + taskId,
-                "download:chunks:" + taskId  // 清理下载任务的分片记录
-        );
-        log.info("清理任务缓存: taskId={}", taskId);
+                START_TIME_PREFIX + taskId
+        ));
     }
 
-    /**
-     * 批量清理任务缓存
-     *
-     * @param taskIds
-     */
     public void cleanTasks(List<String> taskIds) {
-        taskIds.forEach(this::cleanTask);
+        if (taskIds != null) {
+            taskIds.forEach(this::cleanTask);
+        }
     }
 
-    /**
-     * 延长任务缓存过期时间
-     */
+    public void deleteDownloadBitmap(String taskId) {
+        stringRedisTemplate.delete(DOWNLOAD_BITMAP_PREFIX + taskId);
+    }
+
     public void extendTaskExpire(String taskId, long days) {
         long seconds = days * 24 * 60 * 60;
         redisRepository.expire(TASK_PREFIX + taskId, seconds);
-        redisRepository.expire(CHUNKS_PREFIX + taskId, seconds);
-        redisRepository.expire(BYTES_PREFIX + taskId, seconds);
-        redisRepository.expire(START_TIME_PREFIX + taskId, seconds);
+        stringRedisTemplate.expire(UPLOAD_BITMAP_PREFIX + taskId, seconds, TimeUnit.SECONDS);
+        stringRedisTemplate.expire(UPLOAD_ETAGS_PREFIX + taskId, seconds, TimeUnit.SECONDS);
+        stringRedisTemplate.expire(DOWNLOAD_BITMAP_PREFIX + taskId, seconds, TimeUnit.SECONDS);
+        stringRedisTemplate.expire(BYTES_PREFIX + taskId, seconds, TimeUnit.SECONDS);
+        stringRedisTemplate.expire(START_TIME_PREFIX + taskId, seconds, TimeUnit.SECONDS);
     }
 
-    /**
-     * 检查 Set 中是否存在某个值
-     */
-    public boolean sHasKey(String key, Object value) {
-        return redisRepository.sHasKey(key, value);
-    }
-
-    /**
-     * 将数据放入 Set 缓存并设置过期时间
-     */
-    public Long sSetAndTime(String key, long time, Object... values) {
-        return redisRepository.sSetAndTime(key, time, values);
-    }
-
-    /**
-     * 获取 Set 缓存的大小
-     */
-    public Long sGetSetSize(String key) {
-        return redisRepository.sGetSetSize(key);
-    }
-
-    /**
-     * 获取 Set 中的所有值
-     */
-    public Set<Object> sGet(String key) {
-        return redisRepository.sGet(key);
-    }
-
-    /**
-     * 删除指定的 Redis key
-     */
-    public void deleteKey(String key) {
-        redisRepository.del(key);
-    }
-    
-    /**
-     * 尝试获取分布式锁
-     * 
-     * @param lockKey 锁的键
-     * @param expireSeconds 锁的过期时间（秒）
-     * @return 是否成功获取锁
-     */
-    public boolean tryLock(String lockKey, long expireSeconds) {
-        try {
-            // 使用 SETNX 实现分布式锁
-            Boolean result = redisRepository.setIfAbsent(lockKey, "locked", expireSeconds);
-            boolean locked = result != null && result;
-            log.debug("尝试获取锁: key={}, result={}", lockKey, locked);
-            return locked;
-        } catch (Exception e) {
-            log.error("获取锁失败: key={}", lockKey, e);
-            return false;
-        }
-    }
-    
-    /**
-     * 释放分布式锁
-     * 
-     * @param lockKey 锁的键
-     */
-    public void releaseLock(String lockKey) {
-        try {
-            redisRepository.del(lockKey);
-            log.debug("释放锁: key={}", lockKey);
-        } catch (Exception e) {
-            log.error("释放锁失败: key={}", lockKey, e);
-        }
-    }
-    
-    /**
-     * 缓存完成事件数据（供前端轮询使用）
-     * 
-     * @param taskId 任务ID
-     * @param completeData 完成事件数据
-     */
     public void cacheCompleteEvent(String taskId, Object completeData) {
         String key = "transfer:complete:" + taskId;
         redisRepository.setExpire(key, completeData, TASK_EXPIRE_DAYS);
-        log.debug("缓存完成事件: taskId={}", taskId);
     }
-    
-    /**
-     * 获取并删除完成事件数据（前端轮询接口使用）
-     * 
-     * @param taskId 任务ID
-     * @return 完成事件数据，如果不存在返回 null
-     */
+
     public Object getAndRemoveCompleteEvent(String taskId) {
         String key = "transfer:complete:" + taskId;
         Object data = redisRepository.get(key);
         if (data != null) {
             redisRepository.del(key);
-            log.debug("获取并删除完成事件: taskId={}", taskId);
         }
         return data;
+    }
+
+    private static long toLong(Object val) {
+        if (val instanceof Number n) {
+            return n.longValue();
+        }
+        return Long.parseLong(val.toString());
     }
 }

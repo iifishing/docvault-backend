@@ -5,6 +5,8 @@ import cn.hutool.core.collection.CollUtil;
 import cn.hutool.core.util.IdUtil;
 import cn.hutool.core.util.StrUtil;
 import com.mybatisflex.core.paginate.Page;
+import com.mybatisflex.core.query.QueryCondition;
+import com.mybatisflex.core.update.UpdateChain;
 import com.mybatisflex.core.util.UpdateEntity;
 import com.xddcodec.fs.file.domain.FileInfo;
 import com.xddcodec.fs.file.domain.dto.CopyFileCmd;
@@ -18,6 +20,7 @@ import com.xddcodec.fs.file.domain.vo.FileDetailVO;
 import com.xddcodec.fs.file.domain.vo.FileVO;
 import com.xddcodec.fs.file.mapper.FileInfoMapper;
 import com.xddcodec.fs.file.service.FileInfoService;
+import com.xddcodec.fs.file.util.FileTreePathHelper;
 import com.xddcodec.fs.framework.common.domain.PageResult;
 import com.xddcodec.fs.framework.common.enums.FileTypeEnum;
 import com.xddcodec.fs.framework.common.context.WorkspaceContext;
@@ -61,6 +64,62 @@ public class FileInfoServiceImpl extends ServiceImpl<FileInfoMapper, FileInfo> i
 
     @Autowired
     private StorageServiceFacade storageServiceFacade;
+
+    /**
+     * 统一在写入前自动补全物化路径 tree_path，确保秒传、分片合并、文件收集等全部写入口一致落库
+     */
+    @Override
+    public boolean save(FileInfo entity) {
+        if (entity != null) {
+            if (StrUtil.isBlank(entity.getId())) {
+                entity.setId(IdUtil.fastSimpleUUID());
+            }
+            if (FileTreePathHelper.isUninitialized(entity.getTreePath())) {
+                entity.setTreePath(resolveTreePathForParent(
+                        entity.getWorkspaceId(),
+                        entity.getParentId(),
+                        entity.getId()
+                ));
+            }
+        }
+        return super.save(entity);
+    }
+
+    private String ensureTreePath(FileInfo fileInfo) {
+        if (fileInfo == null) {
+            return FileTreePathHelper.ROOT_PLACEHOLDER;
+        }
+        if (!FileTreePathHelper.isUninitialized(fileInfo.getTreePath())) {
+            return FileTreePathHelper.normalizePrefix(fileInfo.getTreePath());
+        }
+        String resolved = resolveTreePathForParent(
+                fileInfo.getWorkspaceId(),
+                fileInfo.getParentId(),
+                fileInfo.getId()
+        );
+        fileInfo.setTreePath(resolved);
+        UpdateChain.of(FileInfo.class)
+                .set(FileInfo::getTreePath, resolved)
+                .where(FILE_INFO.ID.eq(fileInfo.getId()))
+                .update();
+        return resolved;
+    }
+
+    private String resolveTreePathForParent(String workspaceId, String parentId, String selfId) {
+        if (StrUtil.isBlank(parentId)) {
+            return FileTreePathHelper.buildTreePath(null, selfId);
+        }
+        QueryWrapper query = new QueryWrapper().where(FILE_INFO.ID.eq(parentId));
+        if (StrUtil.isNotBlank(workspaceId)) {
+            query.and(FILE_INFO.WORKSPACE_ID.eq(workspaceId));
+        }
+        FileInfo parent = getOne(query);
+        if (parent == null) {
+            return FileTreePathHelper.buildTreePath(null, selfId);
+        }
+        String parentPath = ensureTreePath(parent);
+        return FileTreePathHelper.buildTreePath(parentPath, selfId);
+    }
 
     @Override
     public FileInfo getAuthorizedFile(String fileId) {
@@ -125,72 +184,34 @@ public class FileInfoServiceImpl extends ServiceImpl<FileInfoMapper, FileInfo> i
         String workspaceId = WorkspaceContext.getWorkspaceId();
         List<FileInfo> fileInfoList = list(new QueryWrapper()
                 .where(FILE_INFO.ID.in(fileIds))
-                .and(FILE_INFO.WORKSPACE_ID.eq(workspaceId)));
+                .and(FILE_INFO.WORKSPACE_ID.eq(workspaceId))
+                .and(FILE_INFO.IS_DELETED.eq(false)));
         if (fileInfoList.isEmpty()) {
             return;
         }
 
-        // 收集所有需要删除的文件（包括子文件）
-        List<FileInfo> toDeleteList = new ArrayList<>();
-        LocalDateTime now = LocalDateTime.now();
-
+        List<String> directIds = new ArrayList<>(fileInfoList.size());
+        List<String> dirPrefixes = new ArrayList<>();
         for (FileInfo fileInfo : fileInfoList) {
-            if (!fileInfo.getIsDeleted()) {
-                toDeleteList.add(fileInfo);
-
-                // 如果是文件夹，递归获取所有子文件和子文件夹
-                if (fileInfo.getIsDir()) {
-                    List<FileInfo> children = getAllChildrenRecursively(fileInfo.getId(), workspaceId, false);
-                    toDeleteList.addAll(children);
-                }
+            directIds.add(fileInfo.getId());
+            if (Boolean.TRUE.equals(fileInfo.getIsDir())) {
+                dirPrefixes.add(ensureTreePath(fileInfo));
             }
         }
 
-        if (toDeleteList.isEmpty()) {
-            return;
+        QueryCondition targetScope = FILE_INFO.ID.in(directIds);
+        for (String prefix : dirPrefixes) {
+            targetScope = targetScope.or(FILE_INFO.TREE_PATH.likeRaw(prefix + "%"));
         }
 
-        // 批量标记为删除
-        toDeleteList.forEach(fileInfo -> {
-            fileInfo.setIsDeleted(true);
-            fileInfo.setDeletedTime(now);
-        });
-
-        this.updateBatch(toDeleteList);
-    }
-
-
-    /**
-     * 递归获取文件夹下的所有子文件和子文件夹
-     *
-     * @param parentId       父文件夹ID
-     * @param includeDeleted 是否包含已删除的文件
-     * @return 所有子文件列表
-     */
-    private List<FileInfo> getAllChildrenRecursively(String parentId, String workspaceId, boolean includeDeleted) {
-        List<FileInfo> allChildren = new ArrayList<>();
-
-        // 查询直接子文件
-        QueryWrapper query = new QueryWrapper()
-                .where(FILE_INFO.PARENT_ID.eq(parentId))
-                .and(FILE_INFO.WORKSPACE_ID.eq(workspaceId));
-
-        if (!includeDeleted) {
-            query.and(FILE_INFO.IS_DELETED.eq(false));
-        }
-
-        List<FileInfo> directChildren = list(query);
-
-        for (FileInfo child : directChildren) {
-            allChildren.add(child);
-
-            // 如果是文件夹，递归查询
-            if (child.getIsDir()) {
-                allChildren.addAll(getAllChildrenRecursively(child.getId(), workspaceId, includeDeleted));
-            }
-        }
-
-        return allChildren;
+        LocalDateTime now = LocalDateTime.now();
+        UpdateChain.of(FileInfo.class)
+                .set(FileInfo::getIsDeleted, true)
+                .set(FileInfo::getDeletedTime, now)
+                .where(FILE_INFO.WORKSPACE_ID.eq(workspaceId))
+                .and(FILE_INFO.IS_DELETED.eq(false))
+                .and(targetScope)
+                .update();
     }
 
 
@@ -201,11 +222,13 @@ public class FileInfoServiceImpl extends ServiceImpl<FileInfoMapper, FileInfo> i
         String userId = StpUtil.getLoginIdAsString();
         String workspaceId = WorkspaceContext.getWorkspaceId();
         String platformConfigId = StoragePlatformContextHolder.getConfigId();
+        String parentTreePath = null;
         if (StrUtil.isNotBlank(cmd.getParentId())) {
             FileInfo parent = getAuthorizedFile(cmd.getParentId());
             if (!Boolean.TRUE.equals(parent.getIsDir())) {
                 throw new BusinessException(I18nUtils.getMessage("file.target.dir.invalid"));
             }
+            parentTreePath = ensureTreePath(parent);
         }
         String baseName = cmd.getFolderName().trim();
         String finalName = generateUniqueName(
@@ -222,6 +245,7 @@ public class FileInfoServiceImpl extends ServiceImpl<FileInfoMapper, FileInfo> i
         dirInfo.setDisplayName(finalName);
         dirInfo.setIsDir(true);
         dirInfo.setParentId(cmd.getParentId());
+        dirInfo.setTreePath(FileTreePathHelper.buildTreePath(parentTreePath, folderId));
         dirInfo.setWorkspaceId(workspaceId);
         dirInfo.setUserId(userId);
         dirInfo.setStoragePlatformSettingId(platformConfigId);
@@ -267,27 +291,45 @@ public class FileInfoServiceImpl extends ServiceImpl<FileInfoMapper, FileInfo> i
         String targetDirId = StringUtils.isBlank(cmd.getDirId()) ? null : cmd.getDirId();
         String workspaceId = WorkspaceContext.getWorkspaceId();
 
+        // 按 id 字典序加行锁（FOR UPDATE），防止并发互移形成目录环或死锁
+        TreeSet<String> idsToLock = new TreeSet<>(cmd.getFileIds());
         if (targetDirId != null) {
-            FileInfo dirInfo = getAuthorizedFile(targetDirId);
-            if (dirInfo == null || !dirInfo.getIsDir()) {
-                throw new BusinessException(I18nUtils.getMessage("file.target.dir.invalid"));
+            idsToLock.add(targetDirId);
+        }
+        Map<String, FileInfo> lockedMap = new HashMap<>(idsToLock.size() * 2);
+        for (String lockId : idsToLock) {
+            FileInfo locked = mapper.selectByIdForUpdate(lockId, workspaceId);
+            if (locked != null) {
+                lockedMap.put(lockId, locked);
             }
         }
 
-        List<FileInfo> fileInfos = list(new QueryWrapper()
-                .where(FILE_INFO.ID.in(cmd.getFileIds()))
-                .and(FILE_INFO.WORKSPACE_ID.eq(workspaceId))
-                .and(FILE_INFO.IS_DELETED.eq(false)));
-        List<FileInfo> updateList = new ArrayList<>();
+        String targetTreePath = null;
+        if (targetDirId != null) {
+            FileInfo dirInfo = lockedMap.get(targetDirId);
+            if (dirInfo == null || Boolean.TRUE.equals(dirInfo.getIsDeleted()) || !Boolean.TRUE.equals(dirInfo.getIsDir())) {
+                throw new BusinessException(I18nUtils.getMessage("file.target.dir.invalid"));
+            }
+            targetTreePath = ensureTreePath(dirInfo);
+        }
 
+        List<FileInfo> fileInfos = cmd.getFileIds().stream()
+                .distinct()
+                .map(lockedMap::get)
+                .filter(f -> f != null && !Boolean.TRUE.equals(f.getIsDeleted()))
+                .toList();
+
+        LocalDateTime now = LocalDateTime.now();
         for (FileInfo fileInfo : fileInfos) {
             if (Objects.equals(fileInfo.getParentId(), targetDirId)) {
                 continue;
             }
 
-            if (targetDirId != null && fileInfo.getIsDir()) {
-                if (fileInfo.getId().equals(targetDirId) || isSubDirectory(fileInfo.getId(), targetDirId, workspaceId)) {
-                    throw new BusinessException(I18nUtils.getMessage("file.cannot.move.to.self", 
+            String oldTreePath = ensureTreePath(fileInfo);
+            if (targetDirId != null && Boolean.TRUE.equals(fileInfo.getIsDir())) {
+                if (fileInfo.getId().equals(targetDirId)
+                        || FileTreePathHelper.isSameOrDescendant(oldTreePath, targetTreePath)) {
+                    throw new BusinessException(I18nUtils.getMessage("file.cannot.move.to.self",
                             new Object[]{fileInfo.getDisplayName()}));
                 }
             }
@@ -301,15 +343,18 @@ public class FileInfoServiceImpl extends ServiceImpl<FileInfoMapper, FileInfo> i
                     fileInfo.getStoragePlatformSettingId()
             );
 
+            String newTreePath = FileTreePathHelper.buildTreePath(targetTreePath, fileInfo.getId());
             FileInfo updateEntity = UpdateEntity.of(FileInfo.class, fileInfo.getId());
             updateEntity.setParentId(targetDirId);
             updateEntity.setDisplayName(finalName);
-            updateEntity.setUpdateTime(LocalDateTime.now());
-            updateList.add(updateEntity);
-        }
-
-        if (!updateList.isEmpty()) {
-            this.updateBatch(updateList);
+            updateEntity.setUpdateTime(now);
+            if (!Boolean.TRUE.equals(fileInfo.getIsDir())) {
+                updateEntity.setTreePath(newTreePath);
+                this.updateById(updateEntity);
+            } else {
+                this.updateById(updateEntity);
+                mapper.rewriteSubtreeTreePath(workspaceId, oldTreePath, newTreePath, now);
+            }
         }
     }
 
@@ -324,6 +369,7 @@ public class FileInfoServiceImpl extends ServiceImpl<FileInfoMapper, FileInfo> i
         String userId = StpUtil.getLoginIdAsString();
         String targetDirId = StringUtils.isBlank(cmd.getDirId()) ? null : cmd.getDirId();
         String targetStorageId = StoragePlatformContextHolder.getConfigId();
+        String targetTreePath = null;
 
         if (targetDirId != null) {
             FileInfo targetDir = getAuthorizedFile(targetDirId);
@@ -331,6 +377,7 @@ public class FileInfoServiceImpl extends ServiceImpl<FileInfoMapper, FileInfo> i
                 throw new BusinessException(I18nUtils.getMessage("file.target.dir.invalid"));
             }
             targetStorageId = targetDir.getStoragePlatformSettingId();
+            targetTreePath = ensureTreePath(targetDir);
         }
 
         List<String> requestedIds = cmd.getFileIds().stream().distinct().toList();
@@ -351,9 +398,10 @@ public class FileInfoServiceImpl extends ServiceImpl<FileInfoMapper, FileInfo> i
             if (!sameStorage(source.getStoragePlatformSettingId(), targetStorageId)) {
                 throw new BusinessException(I18nUtils.getMessage("file.cannot.copy.across.storage"));
             }
+            String sourceTreePath = ensureTreePath(source);
             if (targetDirId != null && Boolean.TRUE.equals(source.getIsDir())
                     && (source.getId().equals(targetDirId)
-                    || isSubDirectory(source.getId(), targetDirId, workspaceId))) {
+                    || FileTreePathHelper.isSameOrDescendant(sourceTreePath, targetTreePath))) {
                 throw new BusinessException(I18nUtils.getMessage(
                         "file.cannot.copy.to.self", new Object[]{source.getDisplayName()}));
             }
@@ -368,10 +416,10 @@ public class FileInfoServiceImpl extends ServiceImpl<FileInfoMapper, FileInfo> i
             );
             LocalDateTime now = LocalDateTime.now();
             List<FileInfo> copies = new ArrayList<>();
-            FileInfo topLevelCopy = cloneFileInfo(source, targetDirId, topLevelName, userId, now);
+            FileInfo topLevelCopy = cloneFileInfo(source, targetDirId, targetTreePath, topLevelName, userId, now);
             copies.add(topLevelCopy);
             if (Boolean.TRUE.equals(source.getIsDir())) {
-                cloneDirectoryChildren(source.getId(), topLevelCopy.getId(), workspaceId, userId, now, copies);
+                cloneDirectorySubtree(source.getId(), sourceTreePath, topLevelCopy, workspaceId, userId, now, copies);
             }
 
             // 每个顶层项目单独批量落库，让下一项的重名检测能够看到前一项。
@@ -381,40 +429,66 @@ public class FileInfoServiceImpl extends ServiceImpl<FileInfoMapper, FileInfo> i
         return copiedTopLevelFiles;
     }
 
-    private void cloneDirectoryChildren(String sourceParentId,
-                                        String targetParentId,
-                                        String workspaceId,
-                                        String userId,
-                                        LocalDateTime now,
-                                        List<FileInfo> copies) {
-        List<FileInfo> children = list(new QueryWrapper()
-                .where(FILE_INFO.PARENT_ID.eq(sourceParentId))
-                .and(FILE_INFO.WORKSPACE_ID.eq(workspaceId))
+    /**
+     * 基于物化路径单次 SQL 加载整棵子树后在内存中重建拷贝树，消除递归 N 次查询
+     */
+    private void cloneDirectorySubtree(String sourceRootId,
+                                       String sourceRootTreePath,
+                                       FileInfo targetRootCopy,
+                                       String workspaceId,
+                                       String userId,
+                                       LocalDateTime now,
+                                       List<FileInfo> copies) {
+        List<FileInfo> descendants = list(new QueryWrapper()
+                .where(FILE_INFO.WORKSPACE_ID.eq(workspaceId))
                 .and(FILE_INFO.IS_DELETED.eq(false))
+                .and(FILE_INFO.TREE_PATH.likeRaw(sourceRootTreePath + "%"))
+                .and(FILE_INFO.ID.ne(sourceRootId))
                 .orderBy(FILE_INFO.IS_DIR.desc(), FILE_INFO.UPLOAD_TIME.asc()));
+        if (CollUtil.isEmpty(descendants)) {
+            return;
+        }
 
-        for (FileInfo child : children) {
-            FileInfo childCopy = cloneFileInfo(
-                    child,
-                    targetParentId,
-                    child.getDisplayName(),
-                    userId,
-                    now
-            );
-            copies.add(childCopy);
-            if (Boolean.TRUE.equals(child.getIsDir())) {
-                cloneDirectoryChildren(child.getId(), childCopy.getId(), workspaceId, userId, now, copies);
+        Map<String, List<FileInfo>> childrenByParent = new HashMap<>();
+        for (FileInfo node : descendants) {
+            childrenByParent.computeIfAbsent(node.getParentId(), k -> new ArrayList<>()).add(node);
+        }
+
+        Deque<Map.Entry<String, FileInfo>> queue = new ArrayDeque<>();
+        queue.add(Map.entry(sourceRootId, targetRootCopy));
+        while (!queue.isEmpty()) {
+            Map.Entry<String, FileInfo> pair = queue.poll();
+            List<FileInfo> directChildren = childrenByParent.get(pair.getKey());
+            if (CollUtil.isEmpty(directChildren)) {
+                continue;
+            }
+            FileInfo parentCopy = pair.getValue();
+            for (FileInfo child : directChildren) {
+                FileInfo childCopy = cloneFileInfo(
+                        child,
+                        parentCopy.getId(),
+                        parentCopy.getTreePath(),
+                        child.getDisplayName(),
+                        userId,
+                        now
+                );
+                copies.add(childCopy);
+                if (Boolean.TRUE.equals(child.getIsDir())) {
+                    queue.add(Map.entry(child.getId(), childCopy));
+                }
             }
         }
     }
 
     private FileInfo cloneFileInfo(FileInfo source,
                                    String parentId,
+                                   String parentTreePath,
                                    String displayName,
                                    String userId,
                                    LocalDateTime now) {
         FileInfo copy = new FileInfo();
-        copy.setId(IdUtil.fastSimpleUUID());
+        String copyId = IdUtil.fastSimpleUUID();
+        copy.setId(copyId);
         copy.setObjectKey(source.getObjectKey());
         copy.setOriginalName(source.getOriginalName());
         copy.setDisplayName(displayName);
@@ -423,6 +497,7 @@ public class FileInfoServiceImpl extends ServiceImpl<FileInfoMapper, FileInfo> i
         copy.setMimeType(source.getMimeType());
         copy.setIsDir(source.getIsDir());
         copy.setParentId(parentId);
+        copy.setTreePath(FileTreePathHelper.buildTreePath(parentTreePath, copyId));
         copy.setWorkspaceId(source.getWorkspaceId());
         copy.setUserId(userId);
         copy.setContentMd5(source.getContentMd5());
@@ -437,22 +512,6 @@ public class FileInfoServiceImpl extends ServiceImpl<FileInfoMapper, FileInfo> i
 
     private boolean sameStorage(String left, String right) {
         return Objects.equals(StrUtil.blankToDefault(left, ""), StrUtil.blankToDefault(right, ""));
-    }
-
-    // 检查target Id是否是source Id的子目录
-    private boolean isSubDirectory(String sourceId, String targetId, String workspaceId) {
-        FileInfo current = getOne(new QueryWrapper()
-                .where(FILE_INFO.ID.eq(targetId))
-                .and(FILE_INFO.WORKSPACE_ID.eq(workspaceId)));
-        while (current != null && current.getParentId() != null) {
-            if (current.getParentId().equals(sourceId)) {
-                return true;
-            }
-            current = getOne(new QueryWrapper()
-                    .where(FILE_INFO.ID.eq(current.getParentId()))
-                    .and(FILE_INFO.WORKSPACE_ID.eq(workspaceId)));
-        }
-        return false;
     }
 
     /**
@@ -600,26 +659,26 @@ public class FileInfoServiceImpl extends ServiceImpl<FileInfoMapper, FileInfo> i
     public List<FileVO> getDirectoryTreePath(String dirId) {
         String workspaceId = WorkspaceContext.getWorkspaceId();
         FileInfo fileInfo = getAuthorizedFile(dirId);
-
-        List<FileVO> pathList = new ArrayList<>();
-        FileInfo current = fileInfo;
-
-        // 递归向上查找，直到根节点（parent_id 为 null）
-        while (current != null) {
-            FileVO fileVO = converter.convert(current, FileVO.class);
-            pathList.add(0, fileVO);
-
-            // 查找父节点
-            if (current.getParentId() != null) {
-                current = getOne(new QueryWrapper()
-                        .where(FILE_INFO.ID.eq(current.getParentId()))
-                        .and(FILE_INFO.WORKSPACE_ID.eq(workspaceId))
-                        .and(FILE_INFO.IS_DELETED.eq(false)));
-            } else {
-                break;
-            }
+        String treePath = ensureTreePath(fileInfo);
+        List<String> pathIds = FileTreePathHelper.extractPathIds(treePath);
+        if (pathIds.size() <= 1) {
+            return List.of(converter.convert(fileInfo, FileVO.class));
         }
 
+        List<FileInfo> ancestorAndSelf = list(new QueryWrapper()
+                .where(FILE_INFO.WORKSPACE_ID.eq(workspaceId))
+                .and(FILE_INFO.IS_DELETED.eq(false))
+                .and(FILE_INFO.ID.in(pathIds)));
+        Map<String, FileInfo> nodeMap = ancestorAndSelf.stream()
+                .collect(Collectors.toMap(FileInfo::getId, f -> f, (a, b) -> a));
+
+        List<FileVO> pathList = new ArrayList<>(pathIds.size());
+        for (String nodeId : pathIds) {
+            FileInfo node = nodeMap.get(nodeId);
+            if (node != null) {
+                pathList.add(converter.convert(node, FileVO.class));
+            }
+        }
         return pathList;
     }
 
@@ -764,18 +823,19 @@ public class FileInfoServiceImpl extends ServiceImpl<FileInfoMapper, FileInfo> i
     public FileDetailVO getFileDetails(String fileId) {
         FileInfo fileInfo = getAuthorizedFile(fileId);
         FileDetailVO vo = converter.convert(fileInfo, FileDetailVO.class);
-        if (vo.getIsDir()) {
-            Map<String, Long> stats = new HashMap<>();
-            stats.put("size", 0L);
-            stats.getOrDefault("fileCount", 0L);
-            stats.put("fileCount", 0L);
-            stats.put("folderCount", 0L);
-            recursiveAccumulate(fileId, stats);
-
-            //如果为文件夹则需要统计该文件夹下所有文件
-            vo.setSize(stats.get("size"));
-            vo.setIncludeFiles(stats.get("fileCount").intValue());
-            vo.setIncludeFolders(stats.get("folderCount").intValue());
+        if (Boolean.TRUE.equals(vo.getIsDir())) {
+            String workspaceId = WorkspaceContext.getWorkspaceId();
+            String storagePlatformSettingId = StoragePlatformContextHolder.getConfigId();
+            String treePath = ensureTreePath(fileInfo);
+            Map<String, Object> stats = mapper.aggregateSubtreeStats(
+                    workspaceId,
+                    storagePlatformSettingId,
+                    treePath,
+                    fileId
+            );
+            vo.setSize(extractLongStat(stats, "totalSize", "totalsize"));
+            vo.setIncludeFiles((int) extractLongStat(stats, "fileCount", "filecount"));
+            vo.setIncludeFolders((int) extractLongStat(stats, "folderCount", "foldercount"));
         } else {
             vo.setIncludeFiles(0);
             vo.setIncludeFolders(0);
@@ -784,34 +844,22 @@ public class FileInfoServiceImpl extends ServiceImpl<FileInfoMapper, FileInfo> i
         return vo;
     }
 
-    /**
-     * 递归统计文件夹信息
-     */
-    private void recursiveAccumulate(String parentId, Map<String, Long> stats) {
-        String workspaceId = WorkspaceContext.getWorkspaceId();
-        String storagePlatformSettingId = StoragePlatformContextHolder.getConfigId();
-        List<FileInfo> children = this.list(new QueryWrapper()
-                .where(FILE_INFO.PARENT_ID.eq(parentId))
-                .and(FILE_INFO.WORKSPACE_ID.eq(workspaceId))
-                .and(FILE_INFO.STORAGE_PLATFORM_SETTING_ID.eq(storagePlatformSettingId))
-                .and(FILE_INFO.IS_DELETED.eq(false)));
-
-        if (CollUtil.isEmpty(children)) {
-            return;
+    private long extractLongStat(Map<String, Object> stats, String primaryKey, String lowerKey) {
+        if (stats == null || stats.isEmpty()) {
+            return 0L;
         }
-
-        for (FileInfo child : children) {
-            if (child.getIsDir()) {
-                // 统计文件夹个数并向下递归
-                stats.put("folderCount", stats.get("folderCount") + 1);
-                recursiveAccumulate(child.getId(), stats);
-            } else {
-                // 统计文件个数及大小
-                stats.put("fileCount", stats.get("fileCount") + 1);
-                long fileSize = child.getSize() != null ? child.getSize() : 0L;
-                stats.put("size", stats.get("size") + fileSize);
+        Object raw = stats.containsKey(primaryKey) ? stats.get(primaryKey) : stats.get(lowerKey);
+        if (raw instanceof Number number) {
+            return number.longValue();
+        }
+        if (raw != null) {
+            try {
+                return Long.parseLong(raw.toString());
+            } catch (NumberFormatException ignored) {
+                return 0L;
             }
         }
+        return 0L;
     }
 
     @Override
