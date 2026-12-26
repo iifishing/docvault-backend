@@ -4,6 +4,7 @@ import cn.hutool.core.util.IdUtil;
 import cn.hutool.core.util.StrUtil;
 import cn.hutool.crypto.digest.DigestUtil;
 import com.mybatisflex.core.query.QueryWrapper;
+import com.xddcodec.fs.file.cache.DedupBloomFilterService;
 import com.xddcodec.fs.file.cache.TransferTaskCacheManager;
 import com.xddcodec.fs.file.domain.FileCollection;
 import com.xddcodec.fs.file.domain.FileCollectionSubmission;
@@ -33,6 +34,7 @@ import com.xddcodec.fs.storage.facade.StorageServiceFacade;
 import com.xddcodec.fs.storage.plugin.core.IStorageOperationService;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.redisson.api.RLock;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -67,6 +69,7 @@ public class FileCollectionUploadServiceImpl implements FileCollectionUploadServ
     private final FileCollectionSubmissionMapper submissionMapper;
     private final FileInfoService fileInfoService;
     private final FileObjectReferenceService objectReferenceService;
+    private final DedupBloomFilterService dedupBloomFilterService;
     private final TransferTaskCacheManager cacheManager;
     private final StorageServiceFacade storageServiceFacade;
     private final SysOperationLogService operationLogService;
@@ -153,38 +156,41 @@ public class FileCollectionUploadServiceImpl implements FileCollectionUploadServ
         cacheManager.cacheTask(task);
 
         String storageSettingId = task.getStoragePlatformSettingId();
-        try (FileObjectReferenceService.ReferenceLock ignored =
-                     objectReferenceService.acquireContentLock(
-                             storageSettingId, cmd.getFileMd5(), task.getFileSize())) {
-            FileInfo reusableFile = objectReferenceService.findReusableFile(
-                    cmd.getFileMd5(), task.getFileSize(), storageSettingId);
-            if (reusableFile != null) {
-                try (FileObjectReferenceService.ReferenceLock objectLock =
-                             objectReferenceService.acquireObjectLock(
-                                     reusableFile.getStoragePlatformSettingId(), reusableFile.getObjectKey())) {
+        boolean isEmptyFile = task.getFileSize() == null || task.getFileSize() == 0;
+        if (isEmptyFile || dedupBloomFilterService.mightContain(storageSettingId, cmd.getFileMd5(), task.getFileSize())) {
+            try (FileObjectReferenceService.ReferenceLock ignored =
+                         objectReferenceService.acquireContentLock(
+                                 storageSettingId, cmd.getFileMd5(), task.getFileSize())) {
+                FileInfo reusableFile = objectReferenceService.findReusableFile(
+                        cmd.getFileMd5(), task.getFileSize(), storageSettingId);
+                if (reusableFile != null) {
+                    try (FileObjectReferenceService.ReferenceLock objectLock =
+                                 objectReferenceService.acquireObjectLock(
+                                         reusableFile.getStoragePlatformSettingId(), reusableFile.getObjectKey())) {
+                        FileInfo fileInfo = completeQuickUpload(
+                                authorized, task, reusableFile.getObjectKey(), cmd.getFileMd5());
+                        return CheckUploadResultVO.builder()
+                                .isQuickUpload(true)
+                                .taskId(task.getTaskId())
+                                .fileId(fileInfo.getId())
+                                .message("秒传成功")
+                                .build();
+                    }
+                }
+
+                if (isEmptyFile) {
+                    IStorageOperationService storageService =
+                            storageServiceFacade.getStorageService(storageSettingId);
+                    storageService.uploadFile(new ByteArrayInputStream(new byte[0]), task.getObjectKey());
                     FileInfo fileInfo = completeQuickUpload(
-                            authorized, task, reusableFile.getObjectKey(), cmd.getFileMd5());
+                            authorized, task, task.getObjectKey(), cmd.getFileMd5());
                     return CheckUploadResultVO.builder()
                             .isQuickUpload(true)
                             .taskId(task.getTaskId())
                             .fileId(fileInfo.getId())
-                            .message("秒传成功")
+                            .message("空文件上传成功")
                             .build();
                 }
-            }
-
-            if (task.getFileSize() == null || task.getFileSize() == 0) {
-                IStorageOperationService storageService =
-                        storageServiceFacade.getStorageService(storageSettingId);
-                storageService.uploadFile(new ByteArrayInputStream(new byte[0]), task.getObjectKey());
-                FileInfo fileInfo = completeQuickUpload(
-                        authorized, task, task.getObjectKey(), cmd.getFileMd5());
-                return CheckUploadResultVO.builder()
-                        .isQuickUpload(true)
-                        .taskId(task.getTaskId())
-                        .fileId(fileInfo.getId())
-                        .message("空文件上传成功")
-                        .build();
             }
         }
 
@@ -241,15 +247,14 @@ public class FileCollectionUploadServiceImpl implements FileCollectionUploadServ
         } catch (IOException e) {
             throw new StorageOperationException("关闭上传分片失败", e);
         }
-        cacheManager.addTransferredChunk(taskId, chunkIndex, eTag);
-        cacheManager.recordTransferredBytes(taskId, bytes.length);
+        cacheManager.recordUploadChunkAtomically(taskId, chunkIndex, eTag, bytes.length, task.getTotalChunks());
     }
 
     @Override
     public Set<Integer> getUploadedChunks(String collectionId, String submissionId,
                                           String uploadToken, String taskId) {
         authorizeTask(collectionId, submissionId, uploadToken, taskId);
-        return cacheManager.getTransferredChunkList(taskId).keySet();
+        return cacheManager.getUploadedChunkIndices(taskId);
     }
 
     @Override
@@ -258,8 +263,15 @@ public class FileCollectionUploadServiceImpl implements FileCollectionUploadServ
                                 String uploadToken, String taskId) {
         AuthorizedCollectionTask authorized = authorizeTask(
                 collectionId, submissionId, uploadToken, taskId);
-        String lockKey = "file-collection:merge:" + taskId;
-        if (!cacheManager.tryLock(lockKey, 300)) {
+        RLock mergeLock = cacheManager.getMergeLock("collection:" + taskId);
+        boolean locked;
+        try {
+            locked = mergeLock.tryLock(0L, -1L, java.util.concurrent.TimeUnit.SECONDS);
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+            throw new BusinessException(409, "等待合并锁被中断");
+        }
+        if (!locked) {
             throw new BusinessException(409, "文件正在合并，请勿重复提交");
         }
         try {
@@ -319,6 +331,7 @@ public class FileCollectionUploadServiceImpl implements FileCollectionUploadServ
                     fileInfoService.save(fileInfo);
                 }
             }
+            dedupBloomFilterService.put(fileInfo.getStoragePlatformSettingId(), fileInfo.getContentMd5(), fileInfo.getSize());
 
             if (!Objects.equals(uploadedObjectKey, fileInfo.getObjectKey())) {
                 try {
@@ -331,7 +344,9 @@ public class FileCollectionUploadServiceImpl implements FileCollectionUploadServ
             markTaskCompleted(authorized, task, fileInfo);
             return fileInfo;
         } finally {
-            cacheManager.releaseLock(lockKey);
+            if (mergeLock.isHeldByCurrentThread()) {
+                mergeLock.unlock();
+            }
         }
     }
 
@@ -342,6 +357,7 @@ public class FileCollectionUploadServiceImpl implements FileCollectionUploadServ
         FileInfo fileInfo = buildFileInfo(task, objectKey);
         fileInfo.setContentMd5(fileMd5);
         fileInfoService.save(fileInfo);
+        dedupBloomFilterService.put(fileInfo.getStoragePlatformSettingId(), fileMd5, fileInfo.getSize());
         markTaskCompleted(authorized, task, fileInfo);
         return fileInfo;
     }

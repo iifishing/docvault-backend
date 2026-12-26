@@ -1,6 +1,7 @@
 package com.xddcodec.fs.file;
 
 import com.mybatisflex.core.query.QueryWrapper;
+import com.xddcodec.fs.file.cache.DedupBloomFilterService;
 import com.xddcodec.fs.file.cache.TransferTaskCacheManager;
 import com.xddcodec.fs.file.domain.FileCollection;
 import com.xddcodec.fs.file.domain.FileCollectionSubmission;
@@ -42,8 +43,8 @@ class FileCollectionFolderUploadTest {
     private final Map<String, FileInfo> directories = new HashMap<>();
     private final FileCollectionUploadServiceImpl service = new FileCollectionUploadServiceImpl(
             collections, tasks, mock(FileTransferTaskMapper.class), submissions, files,
-            mock(FileObjectReferenceService.class), cache, mock(StorageServiceFacade.class),
-            mock(SysOperationLogService.class));
+            mock(FileObjectReferenceService.class), mock(DedupBloomFilterService.class),
+            cache, mock(StorageServiceFacade.class), mock(SysOperationLogService.class));
 
     @BeforeEach
     void setUp() {
@@ -125,7 +126,7 @@ class FileCollectionFolderUploadTest {
         task.setParentId("nested");
         directories.put("nested", directory("nested", "submission-root", "资料"));
         when(tasks.getOne(any(QueryWrapper.class))).thenReturn(task);
-        when(cache.getTransferredChunkList("task")).thenReturn(Map.of(0, "etag"));
+        when(cache.getUploadedChunkIndices("task")).thenReturn(Set.of(0));
         assertEquals(Set.of(0), service.getUploadedChunks("collection", "submission", "token", "task"));
         directories.put("nested", directory("nested", "other-submission-root", "资料"));
         assertThrows(BusinessException.class,
@@ -134,7 +135,7 @@ class FileCollectionFolderUploadTest {
         directories.get("nested").setIsDeleted(true);
         assertThrows(BusinessException.class,
                 () -> service.getUploadedChunks("collection", "submission", "token", "task"));
-        verify(cache, times(1)).getTransferredChunkList("task");
+        verify(cache, times(1)).getUploadedChunkIndices("task");
     }
 
     @Test

@@ -69,6 +69,11 @@ public class FileInfo implements Serializable {
     private String parentId;
 
     /**
+     * 物化祖先路径：/{rootId}/.../{selfId}/
+     */
+    private String treePath;
+
+    /**
      * 所属工作空间ID
      */
     private String workspaceId;

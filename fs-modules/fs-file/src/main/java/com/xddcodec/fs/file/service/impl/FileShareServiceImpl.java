@@ -25,6 +25,7 @@ import com.xddcodec.fs.file.service.FileInfoService;
 import com.xddcodec.fs.file.service.FileShareItemService;
 import com.xddcodec.fs.file.service.FileShareService;
 import com.xddcodec.fs.file.service.FileTransferTaskService;
+import com.xddcodec.fs.file.util.FileTreePathHelper;
 import com.xddcodec.fs.framework.common.context.WorkspaceContext;
 import com.xddcodec.fs.framework.common.domain.PageResult;
 import com.xddcodec.fs.framework.common.exception.BusinessException;
@@ -397,15 +398,50 @@ public class FileShareServiceImpl extends ServiceImpl<FileShareMapper, FileShare
     }
 
     private FileInfo getShareAccessibleFile(FileShare share, List<String> shareFileIds, String fileId) {
+        if (CollUtil.isEmpty(shareFileIds)) {
+            throw new BusinessException(I18nUtils.getMessage("share.file.not.in.share"));
+        }
         FileInfo target = fileInfoService.getOne(new QueryWrapper()
                 .where(FILE_INFO.ID.eq(fileId))
                 .and(FILE_INFO.WORKSPACE_ID.eq(share.getWorkspaceId()))
                 .and(FILE_INFO.IS_DELETED.eq(false)));
+        if (target == null) {
+            throw new BusinessException(I18nUtils.getMessage("share.file.not.in.share"));
+        }
+        Set<String> shareIdSet = new HashSet<>(shareFileIds);
+        if (shareIdSet.contains(target.getId())) {
+            return target;
+        }
+
+        // 优先走物化路径 O(1) 鉴权：内存定位最近被分享祖先 + 单次 COUNT 校验中间目录均未被软删
+        if (!FileTreePathHelper.isUninitialized(target.getTreePath())) {
+            List<String> pathIds = FileTreePathHelper.extractPathIds(target.getTreePath());
+            int matchedIdx = -1;
+            for (int i = pathIds.size() - 2; i >= 0; i--) {
+                if (shareIdSet.contains(pathIds.get(i))) {
+                    matchedIdx = i;
+                    break;
+                }
+            }
+            if (matchedIdx < 0) {
+                throw new BusinessException(I18nUtils.getMessage("share.file.not.in.share"));
+            }
+            List<String> ancestorsToVerify = pathIds.subList(matchedIdx, pathIds.size() - 1);
+            long aliveCount = fileInfoService.count(new QueryWrapper()
+                    .where(FILE_INFO.WORKSPACE_ID.eq(share.getWorkspaceId()))
+                    .and(FILE_INFO.IS_DELETED.eq(false))
+                    .and(FILE_INFO.ID.in(ancestorsToVerify)));
+            if (aliveCount == ancestorsToVerify.size()) {
+                return target;
+            }
+            throw new BusinessException(I18nUtils.getMessage("share.file.not.in.share"));
+        }
+
+        // 兼容兜底：若极个别历史脏行未初始化 tree_path，回退父链遍历
         FileInfo current = target;
         Set<String> visited = new HashSet<>();
-
         while (current != null && visited.add(current.getId())) {
-            if (shareFileIds.contains(current.getId())) {
+            if (shareIdSet.contains(current.getId())) {
                 return target;
             }
             if (StringUtils.isEmpty(current.getParentId())) {
