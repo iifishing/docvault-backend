@@ -4,10 +4,13 @@ import com.xddcodec.fs.file.cache.TransferTaskCacheManager;
 import com.xddcodec.fs.file.domain.FileTransferTask;
 import com.xddcodec.fs.file.mapper.FileTransferTaskMapper;
 import com.xddcodec.fs.file.enums.TransferTaskStatus;
+import com.xddcodec.fs.file.enums.TransferTaskType;
 import com.xddcodec.fs.file.service.TransferSseService;
 import com.xddcodec.fs.framework.common.utils.ErrorMessageUtils;
+import com.xddcodec.fs.system.quota.service.WorkspaceQuotaService;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.stereotype.Component;
 
 import java.time.LocalDateTime;
@@ -23,6 +26,7 @@ public class UploadTaskExceptionHandler {
     private final FileTransferTaskMapper fileTransferTaskMapper;
     private final TransferTaskCacheManager cacheManager;
     private final TransferSseService transferSseService;
+    private final ObjectProvider<WorkspaceQuotaService> workspaceQuotaServiceProvider;
 
     /**
      * 处理任务失败
@@ -46,6 +50,16 @@ public class UploadTaskExceptionHandler {
                 task.setErrorMsg(truncateErrorMsg(errorMsg));
                 task.setUpdatedAt(LocalDateTime.now());
                 fileTransferTaskMapper.update(task);
+
+                // M2: 上传任务失败时幂等释放 TCC 冻结存储配额
+                WorkspaceQuotaService quotaService = workspaceQuotaServiceProvider.getIfAvailable();
+                if (quotaService != null && TransferTaskType.upload.equals(task.getTaskType())) {
+                    quotaService.cancelStorage(
+                            task.getWorkspaceId(),
+                            taskId,
+                            "上传任务失败释放预占: " + truncateErrorMsg(errorMsg)
+                    );
+                }
                 
                 // 推送失败消息通过SSE（使用用户友好的错误信息）
                 String userFriendlyMsg = ErrorMessageUtils.extractUserFriendlyMessage(errorMsg);

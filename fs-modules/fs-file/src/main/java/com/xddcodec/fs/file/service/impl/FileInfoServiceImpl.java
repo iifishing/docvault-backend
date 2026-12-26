@@ -33,6 +33,7 @@ import com.mybatisflex.core.query.QueryWrapper;
 import com.mybatisflex.spring.service.impl.ServiceImpl;
 import com.xddcodec.fs.storage.plugin.core.context.StoragePlatformContextHolder;
 import com.xddcodec.fs.storage.facade.StorageServiceFacade;
+import com.xddcodec.fs.system.quota.service.WorkspaceQuotaService;
 import io.github.linpeilie.Converter;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -64,6 +65,9 @@ public class FileInfoServiceImpl extends ServiceImpl<FileInfoMapper, FileInfo> i
 
     @Autowired
     private StorageServiceFacade storageServiceFacade;
+
+    @Autowired(required = false)
+    private WorkspaceQuotaService workspaceQuotaService;
 
     /**
      * 统一在写入前自动补全物化路径 tree_path，确保秒传、分片合并、文件收集等全部写入口一致落库
@@ -422,8 +426,21 @@ public class FileInfoServiceImpl extends ServiceImpl<FileInfoMapper, FileInfo> i
                 cloneDirectorySubtree(source.getId(), sourceTreePath, topLevelCopy, workspaceId, userId, now, copies);
             }
 
-            // 每个顶层项目单独批量落库，让下一项的重名检测能够看到前一项。
-            this.saveBatch(copies);
+            // 每个顶层项目单独校验配额并批量落库，让下一项的重名检测与配额扣减能够看到前一项。
+            long totalCopyBytes = copies.stream()
+                    .filter(f -> !Boolean.TRUE.equals(f.getIsDir()) && f.getSize() != null && f.getSize() > 0L)
+                    .mapToLong(FileInfo::getSize)
+                    .sum();
+            if (totalCopyBytes > 0L && workspaceQuotaService != null) {
+                String copyBizId = "copy:" + topLevelCopy.getId();
+                workspaceQuotaService.tryReserveStorage(workspaceId, copyBizId, totalCopyBytes,
+                        "复制文件预占: " + topLevelCopy.getDisplayName());
+                this.saveBatch(copies);
+                workspaceQuotaService.confirmStorage(workspaceId, copyBizId, totalCopyBytes,
+                        "复制文件实扣: " + topLevelCopy.getDisplayName());
+            } else {
+                this.saveBatch(copies);
+            }
             copiedTopLevelFiles.add(topLevelCopy);
         }
         return copiedTopLevelFiles;
@@ -803,20 +820,8 @@ public class FileInfoServiceImpl extends ServiceImpl<FileInfoMapper, FileInfo> i
     public Long calculateUsedStorage() {
         String workspaceId = WorkspaceContext.getWorkspaceId();
         String storagePlatformSettingId = StoragePlatformContextHolder.getConfigId();
-
-        List<FileInfo> fileInfoList = this.list(new QueryWrapper()
-                .where(FILE_INFO.WORKSPACE_ID.eq(workspaceId)
-                        .and(FILE_INFO.STORAGE_PLATFORM_SETTING_ID.eq(storagePlatformSettingId))
-                        .and(FILE_INFO.IS_DELETED.eq(false))
-                        .and(FILE_INFO.IS_DIR.eq(false))
-                ));
-
-        // 统计总大小
-        return fileInfoList.stream()
-                .map(FileInfo::getSize)
-                .filter(Objects::nonNull)
-                .mapToLong(Long::longValue)
-                .sum();
+        Long total = mapper.sumUsedStorageByWorkspaceAndPlatform(workspaceId, storagePlatformSettingId);
+        return total != null ? total : 0L;
     }
 
     @Override

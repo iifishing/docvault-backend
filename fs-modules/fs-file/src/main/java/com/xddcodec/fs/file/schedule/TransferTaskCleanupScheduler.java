@@ -10,6 +10,7 @@ import com.xddcodec.fs.file.service.FileTransferTaskService;
 import com.xddcodec.fs.framework.nacos.DocVaultDynamicConfigManager;
 import com.xddcodec.fs.storage.facade.StorageServiceFacade;
 import com.xddcodec.fs.storage.plugin.core.IStorageOperationService;
+import com.xddcodec.fs.system.quota.service.WorkspaceQuotaService;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.ObjectProvider;
@@ -35,6 +36,7 @@ public class TransferTaskCleanupScheduler {
     private final TransferTaskCacheManager cacheManager;
     private final StorageServiceFacade storageServiceFacade;
     private final ObjectProvider<DocVaultDynamicConfigManager> configManagerProvider;
+    private final ObjectProvider<WorkspaceQuotaService> workspaceQuotaServiceProvider;
 
     @Scheduled(cron = "0 0 2 * * ?")
     public void cleanupExpiredTasks() {
@@ -120,19 +122,28 @@ public class TransferTaskCleanupScheduler {
     }
 
     private void abortIncompleteMultipartUploads(List<FileTransferTask> tasks) {
+        WorkspaceQuotaService quotaService = workspaceQuotaServiceProvider.getIfAvailable();
         for (FileTransferTask task : tasks) {
-            if (!TransferTaskType.upload.equals(task.getTaskType())
-                    || StrUtil.isBlank(task.getUploadId())
-                    || StrUtil.isBlank(task.getObjectKey())) {
+            if (!TransferTaskType.upload.equals(task.getTaskType())) {
                 continue;
             }
-            try {
-                IStorageOperationService storageService = storageServiceFacade
-                        .getStorageService(task.getStoragePlatformSettingId());
-                storageService.abortMultipartUpload(task.getObjectKey(), task.getUploadId());
-            } catch (Exception e) {
-                log.warn("清理过期分片上传失败: taskId={}, uploadId={}",
-                        task.getTaskId(), task.getUploadId(), e);
+            if (StrUtil.isNotBlank(task.getUploadId()) && StrUtil.isNotBlank(task.getObjectKey())) {
+                try {
+                    IStorageOperationService storageService = storageServiceFacade
+                            .getStorageService(task.getStoragePlatformSettingId());
+                    storageService.abortMultipartUpload(task.getObjectKey(), task.getUploadId());
+                } catch (Exception e) {
+                    log.warn("清理过期分片上传失败: taskId={}, uploadId={}",
+                            task.getTaskId(), task.getUploadId(), e);
+                }
+            }
+            // M2: 孤儿分片任务超期回收时同步释放 TCC 冻结存储容量
+            if (quotaService != null) {
+                try {
+                    quotaService.cancelStorage(task.getWorkspaceId(), task.getTaskId(), "超期孤儿分片清理释放");
+                } catch (Exception ex) {
+                    log.warn("释放超期孤儿分片冻结配额失败: taskId={}, err={}", task.getTaskId(), ex.getMessage());
+                }
             }
         }
     }

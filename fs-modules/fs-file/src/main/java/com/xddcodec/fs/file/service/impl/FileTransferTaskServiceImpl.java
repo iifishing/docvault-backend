@@ -43,6 +43,7 @@ import com.xddcodec.fs.storage.plugin.core.IStorageOperationService;
 import com.xddcodec.fs.storage.plugin.core.context.StoragePlatformContextHolder;
 import com.xddcodec.fs.system.domain.SysUser;
 import com.xddcodec.fs.system.domain.SysUserTransferSetting;
+import com.xddcodec.fs.system.quota.service.WorkspaceQuotaService;
 import com.xddcodec.fs.system.service.SysUserService;
 import com.xddcodec.fs.system.service.SysUserTransferSettingService;
 import io.github.linpeilie.Converter;
@@ -107,6 +108,7 @@ public class FileTransferTaskServiceImpl extends ServiceImpl<FileTransferTaskMap
     private final SysUserService sysUserService;
     private final SysUserTransferSettingService userTransferSettingService;
     private final SysOperationLogService operationLogService;
+    private final WorkspaceQuotaService workspaceQuotaService;
     @Value("${spring.application.name:free-fs}")
     private String applicationName;
     @Value("${fs.folder-download.temp-dir:${java.io.tmpdir}/free-fs-folder-download}")
@@ -279,6 +281,15 @@ public class FileTransferTaskServiceImpl extends ServiceImpl<FileTransferTaskMap
                     null,
                     storagePlatformSettingId
             );
+            // M2: 上传初始化前原子预占冻结工作空间存储容量（防 50 并发争抢超额写穿）
+            if (cmd.getFileSize() != null && cmd.getFileSize() > 0L) {
+                workspaceQuotaService.tryReserveStorage(
+                        workspaceId,
+                        taskId,
+                        cmd.getFileSize(),
+                        "分片上传预占: " + displayName
+                );
+            }
             FileTransferTask task = new FileTransferTask();
             task.setTaskId(taskId);
             task.setUserId(userId);
@@ -306,6 +317,8 @@ public class FileTransferTaskServiceImpl extends ServiceImpl<FileTransferTaskMap
 
             log.info("初始化上传成功: fileName={}", cmd.getFileName());
             return task.getTaskId();
+        } catch (BusinessException be) {
+            throw be;
         } catch (Exception e) {
             log.error("初始化上传失败: fileName={}", cmd.getFileName(), e);
             throw new StorageOperationException(I18nUtils.getMessage("task.init.failed", new Object[]{e.getMessage()}), e);
@@ -445,6 +458,15 @@ public class FileTransferTaskServiceImpl extends ServiceImpl<FileTransferTaskMap
 
             fileInfoService.save(newFileInfo);
             dedupBloomFilterService.put(newFileInfo.getStoragePlatformSettingId(), fileMd5, newFileInfo.getSize());
+            // M2: 秒传落库后幂等将冻结容量转为已实扣
+            if (newFileInfo.getSize() != null && newFileInfo.getSize() > 0L) {
+                workspaceQuotaService.confirmStorage(
+                        task.getWorkspaceId(),
+                        taskId,
+                        newFileInfo.getSize(),
+                        "秒传实扣: " + newFileInfo.getDisplayName()
+                );
+            }
 
             operationLogService.recordSuccessAs(
                     task.getWorkspaceId(),
@@ -728,6 +750,15 @@ public class FileTransferTaskServiceImpl extends ServiceImpl<FileTransferTaskMap
             // 删除任务记录
             this.removeById(task.getId());
 
+            // M2: 取消上传任务时释放 TCC 冻结存储容量（幂等防重）
+            if (TransferTaskType.upload.equals(task.getTaskType())) {
+                workspaceQuotaService.cancelStorage(
+                        task.getWorkspaceId(),
+                        taskId,
+                        "用户取消上传释放预占"
+                );
+            }
+
             // 清理缓存（包括下载任务的进度记录）
             cacheManager.cleanTask(taskId);
 
@@ -926,6 +957,16 @@ public class FileTransferTaskServiceImpl extends ServiceImpl<FileTransferTaskMap
             task.setUploadedChunks(uploadedCount);
             task.setCompleteTime(completeTime);
             this.updateById(task);
+
+            // M2: 分片合并成功后幂等将冻结容量转为已实扣
+            if (fileInfo.getSize() != null && fileInfo.getSize() > 0L) {
+                workspaceQuotaService.confirmStorage(
+                        task.getWorkspaceId(),
+                        taskId,
+                        fileInfo.getSize(),
+                        "分片合并实扣: " + fileInfo.getDisplayName()
+                );
+            }
 
             operationLogService.recordSuccessAs(
                     task.getWorkspaceId(),
