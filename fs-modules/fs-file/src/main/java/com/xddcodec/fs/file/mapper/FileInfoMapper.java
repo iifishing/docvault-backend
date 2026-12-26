@@ -8,6 +8,7 @@ import org.apache.ibatis.annotations.Select;
 import org.apache.ibatis.annotations.Update;
 
 import java.time.LocalDateTime;
+import java.util.List;
 import java.util.Map;
 
 /**
@@ -64,5 +65,54 @@ public interface FileInfoMapper extends BaseMapper<FileInfo> {
             @Param("storageSettingId") String storageSettingId,
             @Param("treePathPrefix") String treePathPrefix,
             @Param("excludeSelfId") String excludeSelfId
+    );
+
+    @Select("""
+            <script>
+            SELECT COALESCE(SUM(COALESCE(size, 0)), 0)
+            FROM file_info
+            WHERE workspace_id = #{workspaceId}
+              AND is_deleted = 0
+              AND is_dir = 0
+              <choose>
+                <when test="storageSettingId == null or storageSettingId == ''">
+                  AND storage_platform_setting_id IS NULL
+                </when>
+                <otherwise>
+                  AND storage_platform_setting_id = #{storageSettingId}
+                </otherwise>
+              </choose>
+            </script>
+            """)
+    Long sumUsedStorageByWorkspaceAndPlatform(
+            @Param("workspaceId") String workspaceId,
+            @Param("storageSettingId") String storageSettingId
+    );
+
+    @Select("""
+            <script>
+            SELECT DATE_FORMAT(upload_time, '%Y-%m-%d') AS uploadDate,
+                   COALESCE(SUM(COALESCE(size, 0)), 0) AS totalBytes
+            FROM file_info
+            WHERE workspace_id = #{workspaceId}
+              AND is_deleted = 0
+              AND is_dir = 0
+              AND upload_time BETWEEN #{startTime} AND #{endTime}
+              <choose>
+                <when test="storageSettingId == null or storageSettingId == ''">
+                  AND storage_platform_setting_id IS NULL
+                </when>
+                <otherwise>
+                  AND storage_platform_setting_id = #{storageSettingId}
+                </otherwise>
+              </choose>
+            GROUP BY DATE_FORMAT(upload_time, '%Y-%m-%d')
+            </script>
+            """)
+    List<Map<String, Object>> sumDailyUsedBytesByWorkspaceAndPlatform(
+            @Param("workspaceId") String workspaceId,
+            @Param("storageSettingId") String storageSettingId,
+            @Param("startTime") LocalDateTime startTime,
+            @Param("endTime") LocalDateTime endTime
     );
 }

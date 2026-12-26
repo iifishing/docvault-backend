@@ -8,6 +8,7 @@ import com.xddcodec.fs.file.domain.qry.FileQry;
 import com.xddcodec.fs.file.domain.vo.FileHomeUsedBytesVO;
 import com.xddcodec.fs.file.domain.vo.FileHomeVO;
 import com.xddcodec.fs.file.domain.vo.FileVO;
+import com.xddcodec.fs.file.mapper.FileInfoMapper;
 import com.xddcodec.fs.file.service.FileHomeService;
 import com.xddcodec.fs.file.service.FileInfoService;
 import com.xddcodec.fs.framework.common.context.WorkspaceContext;
@@ -34,6 +35,7 @@ import static com.xddcodec.fs.file.domain.table.FileInfoTableDef.FILE_INFO;
 public class FileHomeServiceImpl implements FileHomeService {
 
     private final FileInfoService fileInfoService;
+    private final FileInfoMapper fileInfoMapper;
 
     @Override
     public FileHomeVO getFileHomes(FileHomeUsedBytesQry qry) {
@@ -61,25 +63,23 @@ public class FileHomeServiceImpl implements FileHomeService {
         LocalDateTime endTime = now.with(LocalTime.MAX);
         LocalDateTime startTime = calculateStartTime(qry.getDateType(), now);
 
-        QueryWrapper queryWrapper = QueryWrapper.create()
-                .select(FILE_INFO.UPLOAD_TIME, FILE_INFO.SIZE)
-                .where(FILE_INFO.WORKSPACE_ID.eq(workspaceId))
-                .and(FILE_INFO.STORAGE_PLATFORM_SETTING_ID.eq(storageId))
-                .and(FILE_INFO.IS_DIR.eq(false))
-                .and(FILE_INFO.IS_DELETED.eq(false))
-                .and(FILE_INFO.UPLOAD_TIME.between(startTime, endTime));
-
-        List<FileInfo> files = fileInfoService.list(queryWrapper);
-        if (CollUtil.isEmpty(files)) {
+        // M2: 直接在数据库侧 GROUP BY 聚合，避免把数万条文件记录全量拉入 JVM 堆内存
+        List<Map<String, Object>> rows = fileInfoMapper.sumDailyUsedBytesByWorkspaceAndPlatform(
+                workspaceId, storageId, startTime, endTime);
+        if (CollUtil.isEmpty(rows)) {
             return CollUtil.newArrayList();
         }
-        // 内存聚合：按日期字符串分组求和
         DateTimeFormatter fmt = DateTimeFormatter.ofPattern("yyyy-MM-dd");
-        Map<String, Long> dateMap = files.stream()
-                .collect(Collectors.groupingBy(
-                        f -> f.getUploadTime().format(fmt),
-                        Collectors.summingLong(FileInfo::getSize)
-                ));
+        Map<String, Long> dateMap = new java.util.HashMap<>(rows.size() * 2);
+        for (Map<String, Object> row : rows) {
+            Object dateObj = row.containsKey("uploadDate") ? row.get("uploadDate") : row.get("uploaddate");
+            Object bytesObj = row.containsKey("totalBytes") ? row.get("totalBytes") : row.get("totalbytes");
+            if (dateObj != null && bytesObj instanceof Number num) {
+                dateMap.put(dateObj.toString(), num.longValue());
+            } else if (dateObj != null && bytesObj != null) {
+                dateMap.put(dateObj.toString(), Long.parseLong(bytesObj.toString()));
+            }
+        }
 
         double divisor = unitDivisor(qry.getUnit());
 

@@ -32,9 +32,11 @@ import com.xddcodec.fs.log.constant.OperationType;
 import com.xddcodec.fs.log.service.SysOperationLogService;
 import com.xddcodec.fs.storage.facade.StorageServiceFacade;
 import com.xddcodec.fs.storage.plugin.core.IStorageOperationService;
+import com.xddcodec.fs.system.quota.service.WorkspaceQuotaService;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.redisson.api.RLock;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -77,6 +79,9 @@ public class FileCollectionUploadServiceImpl implements FileCollectionUploadServ
     @Value("${spring.application.name:free-fs}")
     private String applicationName;
 
+    @Autowired(required = false)
+    private WorkspaceQuotaService workspaceQuotaService;
+
     @Override
     @Transactional(rollbackFor = Exception.class)
     public String initUpload(String collectionId, String submissionId,
@@ -107,6 +112,14 @@ public class FileCollectionUploadServiceImpl implements FileCollectionUploadServ
 
         FileTransferTask task = new FileTransferTask();
         task.setTaskId(IdUtil.fastSimpleUUID());
+        if (workspaceQuotaService != null && cmd.getFileSize() != null && cmd.getFileSize() > 0L) {
+            workspaceQuotaService.tryReserveStorage(
+                    collection.getWorkspaceId(),
+                    task.getTaskId(),
+                    cmd.getFileSize(),
+                    "收集箱上传预占: " + fileName
+            );
+        }
         task.setUserId(collection.getUserId());
         task.setWorkspaceId(collection.getWorkspaceId());
         task.setCollectionId(collectionId);
@@ -370,6 +383,14 @@ public class FileCollectionUploadServiceImpl implements FileCollectionUploadServ
                 task.getTaskId(), fileInfo.getId(), TransferTaskStatus.completed, now);
         if (completedRows != 1) {
             throw new BusinessException(409, "文件已经上传完成，请勿重复提交");
+        }
+        if (workspaceQuotaService != null && fileInfo.getSize() != null && fileInfo.getSize() > 0L) {
+            workspaceQuotaService.confirmStorage(
+                    task.getWorkspaceId(),
+                    task.getTaskId(),
+                    fileInfo.getSize(),
+                    "收集箱上传实扣: " + fileInfo.getDisplayName()
+            );
         }
         fileCollectionService.recordUploadedFile(
                 task.getCollectionId(), task.getCollectionSubmissionId(), task.getFileSize());

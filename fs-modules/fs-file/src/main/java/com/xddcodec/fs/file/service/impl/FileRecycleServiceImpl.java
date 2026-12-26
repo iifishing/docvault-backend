@@ -2,6 +2,7 @@ package com.xddcodec.fs.file.service.impl;
 
 import cn.dev33.satoken.stp.StpUtil;
 import cn.hutool.core.collection.CollUtil;
+import cn.hutool.core.util.IdUtil;
 import cn.hutool.core.util.StrUtil;
 import com.mybatisflex.core.paginate.Page;
 import com.mybatisflex.core.query.QueryCondition;
@@ -21,9 +22,11 @@ import com.xddcodec.fs.framework.common.domain.PageResult;
 import com.xddcodec.fs.framework.common.exception.BusinessException;
 import com.xddcodec.fs.framework.common.utils.I18nUtils;
 import com.xddcodec.fs.storage.plugin.core.context.StoragePlatformContextHolder;
+import com.xddcodec.fs.system.quota.service.WorkspaceQuotaService;
 import io.github.linpeilie.Converter;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.support.TransactionSynchronization;
@@ -54,6 +57,8 @@ public class FileRecycleServiceImpl implements FileRecycleService {
     private final FileUserFavoritesService fileUserFavoritesService;
 
     private final FileObjectReferenceService objectReferenceService;
+
+    private final ObjectProvider<WorkspaceQuotaService> workspaceQuotaServiceProvider;
 
     @Override
     public PageResult<FileRecycleVO> getRecyclePages(FileRecycleQry qry) {
@@ -198,7 +203,23 @@ public class FileRecycleServiceImpl implements FileRecycleService {
                 ))
                 .values().stream().toList();
 
+        long freedBytes = allFiles.stream()
+                .filter(file -> !Boolean.TRUE.equals(file.getIsDir()) && file.getSize() != null && file.getSize() > 0L)
+                .mapToLong(FileInfo::getSize)
+                .sum();
+
         fileInfoService.removeByIds(allFileIds);
+
+        // M2: 回收站彻底删除后幂等退还工作空间已实扣存储容量
+        WorkspaceQuotaService quotaService = workspaceQuotaServiceProvider.getIfAvailable();
+        if (quotaService != null && freedBytes > 0L) {
+            quotaService.refundStorage(
+                    workspaceId,
+                    "perm-del:" + IdUtil.fastSimpleUUID(),
+                    freedBytes,
+                    "回收站彻底删除释放(" + allFileIds.size() + "项)"
+            );
+        }
 
         try {
             String userId = StpUtil.getLoginIdAsString();

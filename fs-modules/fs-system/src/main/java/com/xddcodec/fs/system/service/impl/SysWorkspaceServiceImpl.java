@@ -16,6 +16,7 @@ import com.xddcodec.fs.system.domain.vo.WorkspaceDetailVO;
 import com.xddcodec.fs.system.domain.vo.WorkspaceVO;
 import com.xddcodec.fs.system.mapper.SysWorkspaceInvitationMapper;
 import com.xddcodec.fs.system.mapper.SysWorkspaceMapper;
+import com.xddcodec.fs.system.quota.service.WorkspaceQuotaService;
 import com.xddcodec.fs.system.service.*;
 import io.github.linpeilie.Converter;
 import lombok.RequiredArgsConstructor;
@@ -47,6 +48,7 @@ public class SysWorkspaceServiceImpl extends ServiceImpl<SysWorkspaceMapper, Sys
     private final SysRolePermissionService rolePermissionService;
     private final SysWorkspaceMemberService memberService;
     private final SysWorkspaceInvitationMapper invitationMapper;
+    private final WorkspaceQuotaService workspaceQuotaService;
 
     @Override
     public List<WorkspaceVO> getWorkspacesByUser(String userId) {
@@ -114,6 +116,9 @@ public class SysWorkspaceServiceImpl extends ServiceImpl<SysWorkspaceMapper, Sys
         workspaceMemberCmd.setUserId(userId);
         workspaceMemberCmd.setRoleId(adminRole.getId());
         memberService.createMember(workspaceMemberCmd);
+
+        // 4. 同事务初始化工作空间存储容量与 AI Token 双配额账户
+        workspaceQuotaService.initAccountIfAbsent(workspace.getId());
 
         return converter.convert(workspace, WorkspaceVO.class);
     }
