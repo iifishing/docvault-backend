@@ -42,6 +42,8 @@
         <sevenzipjbinding.version>23.01-2.2</sevenzipjbinding.version>
         <nacos-client.version>2.4.3</nacos-client.version>
         <redisson.version>3.45.1</redisson.version>
+        <pdfbox.version>3.0.4</pdfbox.version>
+        <poi.version>5.4.0</poi.version>
     </properties>
 
     <!-- 依赖声明-->
@@ -183,6 +185,18 @@
                 <groupId>org.redisson</groupId>
                 <artifactId>redisson</artifactId>
                 <version>${redisson.version}</version>
+            </dependency>
+            <!-- Apache PDFBox 3.x (Page-accurate PDF text extraction) -->
+            <dependency>
+                <groupId>org.apache.pdfbox</groupId>
+                <artifactId>pdfbox</artifactId>
+                <version>${pdfbox.version}</version>
+            </dependency>
+            <!-- Apache POI OOXML (DOCX / XLSX structured extraction) -->
+            <dependency>
+                <groupId>org.apache.poi</groupId>
+                <artifactId>poi-ooxml</artifactId>
+                <version>${poi.version}</version>
             </dependency>
             <!-- ORM  -->
             <dependency>

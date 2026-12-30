@@ -74,6 +74,21 @@ public class FileInfo implements Serializable {
     private String treePath;
 
     /**
+     * 文档异步解析状态：NONE / UPLOADED / PARSING / INDEXED / FAILED / SKIPPED
+     */
+    private String parseStatus;
+
+    /**
+     * 解析失败原因摘要
+     */
+    private String parseError;
+
+    /**
+     * 最近一次解析索引完成时间
+     */
+    private LocalDateTime parsedAt;
+
+    /**
      * 所属工作空间ID
      */
     private String workspaceId;

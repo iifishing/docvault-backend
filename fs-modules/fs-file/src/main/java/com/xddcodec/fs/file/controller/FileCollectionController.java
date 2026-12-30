@@ -9,6 +9,7 @@ import com.xddcodec.fs.file.domain.qry.FileCollectionSubmissionQry;
 import com.xddcodec.fs.file.domain.vo.FileCollectionDeletionResult;
 import com.xddcodec.fs.file.domain.vo.FileCollectionSubmissionVO;
 import com.xddcodec.fs.file.domain.vo.FileCollectionVO;
+import com.xddcodec.fs.file.pipeline.dedup.CollectionSimilarityService;
 import com.xddcodec.fs.file.service.FileCollectionService;
 import com.xddcodec.fs.framework.common.domain.PageResult;
 import com.xddcodec.fs.framework.common.domain.Result;
@@ -25,7 +26,10 @@ import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
+
+import java.util.List;
 
 @Validated
 @RestController
@@ -35,6 +39,7 @@ import org.springframework.web.bind.annotation.RestController;
 public class FileCollectionController {
 
     private final FileCollectionService fileCollectionService;
+    private final CollectionSimilarityService collectionSimilarityService;
     private final SysOperationLogService operationLogService;
 
     @GetMapping("/pages")
@@ -107,5 +112,23 @@ public class FileCollectionController {
             @PathVariable String collectionId,
             @Validated FileCollectionSubmissionQry qry) {
         return fileCollectionService.getSubmissions(collectionId, qry);
+    }
+
+    @GetMapping("/{collectionId}/similarity-reports")
+    @Operation(summary = "查询收集箱双层查重报告列表（支持按 HIGH/MEDIUM/LOW 风险分级筛选）")
+    public Result<List<CollectionSimilarityService.SimilarityReportVO>> getSimilarityReports(
+            @PathVariable String collectionId,
+            @RequestParam(value = "riskLevel", required = false) String riskLevel) {
+        return Result.ok(collectionSimilarityService.listReports(collectionId, riskLevel));
+    }
+
+    @PostMapping("/{collectionId}/similarity-reports/rebuild")
+    @SaCheckPermission("file:share")
+    @Operation(summary = "全量重建收集箱双层查重报告（64位SimHash粗筛 + 段落向量余弦精判）")
+    public Result<CollectionSimilarityService.RebuildSummaryVO> rebuildSimilarityReports(
+            @PathVariable String collectionId,
+            @RequestParam(value = "hammingThreshold", required = false) Integer hammingThreshold) {
+        return Result.ok(collectionSimilarityService.rebuildCollectionReports(
+                collectionId, hammingThreshold != null, hammingThreshold));
     }
 }

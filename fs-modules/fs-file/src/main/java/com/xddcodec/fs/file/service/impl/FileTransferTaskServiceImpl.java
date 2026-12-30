@@ -28,6 +28,8 @@ import com.xddcodec.fs.file.service.FileInfoService;
 import com.xddcodec.fs.file.service.FileObjectReferenceService;
 import com.xddcodec.fs.file.service.FileTransferTaskService;
 import com.xddcodec.fs.file.enums.TransferTaskStatus;
+import com.xddcodec.fs.file.pipeline.outbox.DocumentParseStatus;
+import com.xddcodec.fs.file.pipeline.outbox.OutboxEventService;
 import com.xddcodec.fs.framework.common.context.WorkspaceContext;
 import com.xddcodec.fs.framework.common.exception.BusinessException;
 import com.xddcodec.fs.framework.common.exception.StorageOperationException;
@@ -52,13 +54,16 @@ import lombok.extern.slf4j.Slf4j;
 import org.redisson.api.RLock;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.context.event.ApplicationReadyEvent;
 import org.springframework.context.event.EventListener;
 import org.springframework.core.io.InputStreamResource;
 import org.springframework.core.task.TaskExecutor;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import java.io.ByteArrayInputStream;
 import java.io.FilterInputStream;
@@ -109,6 +114,10 @@ public class FileTransferTaskServiceImpl extends ServiceImpl<FileTransferTaskMap
     private final SysUserTransferSettingService userTransferSettingService;
     private final SysOperationLogService operationLogService;
     private final WorkspaceQuotaService workspaceQuotaService;
+    @Autowired(required = false)
+    private OutboxEventService outboxEventService;
+    @Autowired(required = false)
+    private PlatformTransactionManager transactionManager;
     @Value("${spring.application.name:free-fs}")
     private String applicationName;
     @Value("${fs.folder-download.temp-dir:${java.io.tmpdir}/free-fs-folder-download}")
@@ -455,18 +464,37 @@ public class FileTransferTaskServiceImpl extends ServiceImpl<FileTransferTaskMap
             newFileInfo.setUploadTime(now);
             newFileInfo.setUpdateTime(now);
             newFileInfo.setIsDeleted(false);
+            newFileInfo.setParseStatus(DocumentParseStatus.UPLOADED);
 
-            fileInfoService.save(newFileInfo);
-            dedupBloomFilterService.put(newFileInfo.getStoragePlatformSettingId(), fileMd5, newFileInfo.getSize());
-            // M2: 秒传落库后幂等将冻结容量转为已实扣
-            if (newFileInfo.getSize() != null && newFileInfo.getSize() > 0L) {
-                workspaceQuotaService.confirmStorage(
-                        task.getWorkspaceId(),
-                        taskId,
-                        newFileInfo.getSize(),
-                        "秒传实扣: " + newFileInfo.getDisplayName()
-                );
+            Runnable commitQuickUpload = () -> {
+                fileInfoService.save(newFileInfo);
+                // M2: 秒传落库后幂等将冻结容量转为已实扣
+                if (newFileInfo.getSize() != null && newFileInfo.getSize() > 0L) {
+                    workspaceQuotaService.confirmStorage(
+                            task.getWorkspaceId(),
+                            taskId,
+                            newFileInfo.getSize(),
+                            "秒传实扣: " + newFileInfo.getDisplayName()
+                    );
+                }
+                // 更新任务状态为已完成
+                task.setFileId(fileId);
+                task.setFileMd5(fileMd5);
+                task.setUploadedChunks(task.getTotalChunks()); // 标记为全部完成
+                task.setStatus(TransferTaskStatus.completed);
+                task.setCompleteTime(now);
+                this.updateById(task);
+                // M4: 同事务写入 Outbox 发件箱事件，保障 DB 落库与异步解析事件强一致
+                if (outboxEventService != null) {
+                    outboxEventService.enqueueFileUploaded(newFileInfo);
+                }
+            };
+            if (transactionManager != null) {
+                new TransactionTemplate(transactionManager).executeWithoutResult(status -> commitQuickUpload.run());
+            } else {
+                commitQuickUpload.run();
             }
+            dedupBloomFilterService.put(newFileInfo.getStoragePlatformSettingId(), fileMd5, newFileInfo.getSize());
 
             operationLogService.recordSuccessAs(
                     task.getWorkspaceId(),
@@ -479,14 +507,6 @@ public class FileTransferTaskServiceImpl extends ServiceImpl<FileTransferTaskMap
                     newFileInfo.getDisplayName(),
                     "文件大小: " + FileUtils.formatFileSize(newFileInfo.getSize())
             );
-
-            // 更新任务状态为已完成
-            task.setFileId(fileId);
-            task.setFileMd5(fileMd5);
-            task.setUploadedChunks(task.getTotalChunks()); // 标记为全部完成
-            task.setStatus(TransferTaskStatus.completed);
-            task.setCompleteTime(now);
-            this.updateById(task);
 
             // 清理缓存
             cacheManager.cleanTask(taskId);
@@ -919,7 +939,7 @@ public class FileTransferTaskServiceImpl extends ServiceImpl<FileTransferTaskMap
             String uploadedObjectKey = task.getObjectKey();
             FileInfo fileInfo;
 
-            // 合并完成后再次去重，解决多个相同文件并发上传时都未命中秒传的问题。
+            // 合并完成后再次去重，并在同一短事务内完成 file_info 落库、配额实扣、任务完结与 Outbox 发件箱入队。
             try (FileObjectReferenceService.ReferenceLock ignored =
                          objectReferenceService.acquireContentLock(
                                  task.getStoragePlatformSettingId(),
@@ -932,11 +952,11 @@ public class FileTransferTaskServiceImpl extends ServiceImpl<FileTransferTaskMap
                                  objectReferenceService.acquireObjectLock(
                                          reusableFile.getStoragePlatformSettingId(), reusableFile.getObjectKey())) {
                         fileInfo = buildUploadedFileInfo(task, reusableFile.getObjectKey(), completeTime);
-                        fileInfoService.save(fileInfo);
+                        persistMergedFileAtomically(task, fileInfo, uploadedCount, completeTime);
                     }
                 } else {
                     fileInfo = buildUploadedFileInfo(task, uploadedObjectKey, completeTime);
-                    fileInfoService.save(fileInfo);
+                    persistMergedFileAtomically(task, fileInfo, uploadedCount, completeTime);
                 }
             }
             dedupBloomFilterService.put(fileInfo.getStoragePlatformSettingId(), fileInfo.getContentMd5(), fileInfo.getSize());
@@ -950,22 +970,6 @@ public class FileTransferTaskServiceImpl extends ServiceImpl<FileTransferTaskMap
                     log.warn("删除并发上传产生的重复对象失败: taskId={}, objectKey={}",
                             taskId, uploadedObjectKey, deleteError);
                 }
-            }
-
-            task.setFileId(fileInfo.getId());
-            task.setStatus(TransferTaskStatus.completed);
-            task.setUploadedChunks(uploadedCount);
-            task.setCompleteTime(completeTime);
-            this.updateById(task);
-
-            // M2: 分片合并成功后幂等将冻结容量转为已实扣
-            if (fileInfo.getSize() != null && fileInfo.getSize() > 0L) {
-                workspaceQuotaService.confirmStorage(
-                        task.getWorkspaceId(),
-                        taskId,
-                        fileInfo.getSize(),
-                        "分片合并实扣: " + fileInfo.getDisplayName()
-                );
             }
 
             operationLogService.recordSuccessAs(
@@ -1004,6 +1008,36 @@ public class FileTransferTaskServiceImpl extends ServiceImpl<FileTransferTaskMap
         }
     }
 
+    private void persistMergedFileAtomically(FileTransferTask task,
+                                             FileInfo fileInfo,
+                                             Integer uploadedCount,
+                                             LocalDateTime completeTime) {
+        Runnable commitOp = () -> {
+            fileInfoService.save(fileInfo);
+            task.setFileId(fileInfo.getId());
+            task.setStatus(TransferTaskStatus.completed);
+            task.setUploadedChunks(uploadedCount);
+            task.setCompleteTime(completeTime);
+            this.updateById(task);
+            if (fileInfo.getSize() != null && fileInfo.getSize() > 0L) {
+                workspaceQuotaService.confirmStorage(
+                        task.getWorkspaceId(),
+                        task.getTaskId(),
+                        fileInfo.getSize(),
+                        "分片合并实扣: " + fileInfo.getDisplayName()
+                );
+            }
+            if (outboxEventService != null) {
+                outboxEventService.enqueueFileUploaded(fileInfo);
+            }
+        };
+        if (transactionManager != null) {
+            new TransactionTemplate(transactionManager).executeWithoutResult(status -> commitOp.run());
+        } else {
+            commitOp.run();
+        }
+    }
+
     private FileInfo buildUploadedFileInfo(FileTransferTask task, String objectKey, LocalDateTime completeTime) {
         FileInfo fileInfo = new FileInfo();
         fileInfo.setId(IdUtil.fastSimpleUUID());
@@ -1022,6 +1056,7 @@ public class FileTransferTaskServiceImpl extends ServiceImpl<FileTransferTaskMap
         fileInfo.setUploadTime(completeTime);
         fileInfo.setUpdateTime(completeTime);
         fileInfo.setIsDeleted(false);
+        fileInfo.setParseStatus(DocumentParseStatus.UPLOADED);
         return fileInfo;
     }
 

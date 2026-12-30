@@ -38,7 +38,25 @@ public class FileDocumentMeta implements Serializable {
 
     private String aiTags;
 
+    private String docType;
+
+    private String suggestedName;
+
+    private Integer pageCount;
+
+    private Integer parentChunkCount;
+
+    private Integer childChunkCount;
+
     private Long simhash;
+
+    private Integer simhashBand0;
+
+    private Integer simhashBand1;
+
+    private Integer simhashBand2;
+
+    private Integer simhashBand3;
 
     private LocalDateTime createTime;
 

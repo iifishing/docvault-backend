@@ -9,6 +9,9 @@ import com.mybatisflex.core.query.QueryCondition;
 import com.mybatisflex.core.update.UpdateChain;
 import com.mybatisflex.core.util.UpdateEntity;
 import com.xddcodec.fs.file.domain.FileInfo;
+import com.xddcodec.fs.file.pipeline.outbox.DocumentEventTypes;
+import com.xddcodec.fs.file.pipeline.outbox.DocumentParseStatus;
+import com.xddcodec.fs.file.pipeline.outbox.OutboxEventService;
 import com.xddcodec.fs.file.domain.dto.CopyFileCmd;
 import com.xddcodec.fs.file.domain.dto.CreateDirectoryCmd;
 import com.xddcodec.fs.file.domain.dto.MoveFileCmd;
@@ -69,14 +72,20 @@ public class FileInfoServiceImpl extends ServiceImpl<FileInfoMapper, FileInfo> i
     @Autowired(required = false)
     private WorkspaceQuotaService workspaceQuotaService;
 
+    @Autowired(required = false)
+    private OutboxEventService outboxEventService;
+
     /**
-     * 统一在写入前自动补全物化路径 tree_path，确保秒传、分片合并、文件收集等全部写入口一致落库
+     * 统一在写入前自动补全物化路径 tree_path 与默认 parse_status，确保秒传、分片合并、文件收集等全部写入口一致落库
      */
     @Override
     public boolean save(FileInfo entity) {
         if (entity != null) {
             if (StrUtil.isBlank(entity.getId())) {
                 entity.setId(IdUtil.fastSimpleUUID());
+            }
+            if (StrUtil.isBlank(entity.getParseStatus())) {
+                entity.setParseStatus(DocumentParseStatus.NONE);
             }
             if (FileTreePathHelper.isUninitialized(entity.getTreePath())) {
                 entity.setTreePath(resolveTreePathForParent(
@@ -209,6 +218,11 @@ public class FileInfoServiceImpl extends ServiceImpl<FileInfoMapper, FileInfo> i
         }
 
         LocalDateTime now = LocalDateTime.now();
+        List<FileInfo> affectedFiles = outboxEventService == null ? List.of() : list(new QueryWrapper()
+                .where(FILE_INFO.WORKSPACE_ID.eq(workspaceId))
+                .and(FILE_INFO.IS_DELETED.eq(false))
+                .and(FILE_INFO.IS_DIR.eq(false))
+                .and(targetScope));
         UpdateChain.of(FileInfo.class)
                 .set(FileInfo::getIsDeleted, true)
                 .set(FileInfo::getDeletedTime, now)
@@ -216,6 +230,12 @@ public class FileInfoServiceImpl extends ServiceImpl<FileInfoMapper, FileInfo> i
                 .and(FILE_INFO.IS_DELETED.eq(false))
                 .and(targetScope)
                 .update();
+        if (outboxEventService != null) {
+            for (FileInfo affected : affectedFiles) {
+                affected.setIsDeleted(true);
+                outboxEventService.enqueueFileLifecycleEvent(affected, DocumentEventTypes.FILE_DELETED);
+            }
+        }
     }
 
 
@@ -283,6 +303,9 @@ public class FileInfoServiceImpl extends ServiceImpl<FileInfoMapper, FileInfo> i
         fileInfo.setUpdateTime(now);
         fileInfo.setLastAccessTime(now);
         updateById(fileInfo);
+        if (outboxEventService != null && !Boolean.TRUE.equals(fileInfo.getIsDir())) {
+            outboxEventService.enqueueFileLifecycleEvent(fileInfo, DocumentEventTypes.FILE_METADATA_UPDATED);
+        }
     }
 
     @Override
@@ -355,9 +378,24 @@ public class FileInfoServiceImpl extends ServiceImpl<FileInfoMapper, FileInfo> i
             if (!Boolean.TRUE.equals(fileInfo.getIsDir())) {
                 updateEntity.setTreePath(newTreePath);
                 this.updateById(updateEntity);
+                if (outboxEventService != null) {
+                    fileInfo.setDisplayName(finalName);
+                    fileInfo.setTreePath(newTreePath);
+                    outboxEventService.enqueueFileLifecycleEvent(fileInfo, DocumentEventTypes.FILE_METADATA_UPDATED);
+                }
             } else {
                 this.updateById(updateEntity);
                 mapper.rewriteSubtreeTreePath(workspaceId, oldTreePath, newTreePath, now);
+                if (outboxEventService != null) {
+                    List<FileInfo> movedSubtreeFiles = list(new QueryWrapper()
+                            .where(FILE_INFO.WORKSPACE_ID.eq(workspaceId))
+                            .and(FILE_INFO.IS_DIR.eq(false))
+                            .and(FILE_INFO.IS_DELETED.eq(false))
+                            .and(FILE_INFO.TREE_PATH.likeRaw(newTreePath + "%")));
+                    for (FileInfo movedFile : movedSubtreeFiles) {
+                        outboxEventService.enqueueFileLifecycleEvent(movedFile, DocumentEventTypes.FILE_METADATA_UPDATED);
+                    }
+                }
             }
         }
     }
