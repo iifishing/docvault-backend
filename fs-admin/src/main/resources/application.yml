@@ -133,6 +133,8 @@ security:
     - /apis/share/verify/code
     - /apis/share/**/info
     - /apis/share/**/download/**
+    - /apis/share/**/preview/**
+    - /apis/share/**/folder-download/tasks/**
     - /apis/file-collections/public/**
     - /dav/**
     - /webdav-test/**

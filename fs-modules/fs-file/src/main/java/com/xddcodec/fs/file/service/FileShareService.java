@@ -1,6 +1,9 @@
 package com.xddcodec.fs.file.service;
 
 import com.mybatisflex.core.service.IService;
+import com.xddcodec.fs.file.dlp.DlpScanCmd;
+import com.xddcodec.fs.file.dlp.DlpScanResultVO;
+import com.xddcodec.fs.file.domain.FileInfo;
 import com.xddcodec.fs.file.domain.FileShare;
 import com.xddcodec.fs.file.domain.dto.CreateShareCmd;
 import com.xddcodec.fs.file.domain.dto.VerifyShareCodeCmd;
@@ -108,4 +111,14 @@ public interface FileShareService extends IService<FileShare> {
      * 下载分享文件夹压缩包
      */
     FileDownloadVO downloadFolderTaskFile(String shareId, String taskId);
+
+    /**
+     * 外链前置 AI DLP 敏感信息预检（支持真实文件列表或文本样本演练）
+     */
+    DlpScanResultVO scanShareDlp(DlpScanCmd cmd);
+
+    /**
+     * 校验公开分享内单文件预览权限并返回文件元信息
+     */
+    FileInfo getSharePreviewFile(String shareId, String fileId);
 }

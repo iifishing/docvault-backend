@@ -56,7 +56,10 @@ public final class DocVaultGovernanceYamlParser {
                 asInt(shareMap, "verifyCodeMaxAttemptsPerMin", shareDefaults.verifyCodeMaxAttemptsPerMin()),
                 asBoolean(shareMap, "dlpScanEnabled", shareDefaults.dlpScanEnabled()),
                 asDouble(shareMap, "dlpEntropyThreshold", shareDefaults.dlpEntropyThreshold()),
-                asStringList(shareMap, "dlpBlockedPrefixes", shareDefaults.dlpBlockedPrefixes())
+                asStringList(shareMap, "dlpBlockedPrefixes", shareDefaults.dlpBlockedPrefixes()),
+                asStringList(shareMap, "dlpSensitiveKeywords", shareDefaults.dlpSensitiveKeywords()),
+                asBoolean(shareMap, "dlpLlmDisambiguationEnabled", shareDefaults.dlpLlmDisambiguationEnabled()),
+                asInt(shareMap, "shareCacheLocalTtlSeconds", shareDefaults.shareCacheLocalTtlSeconds())
         );
 
         Map<?, ?> ragMap = asSection(rootMap, "rag");
