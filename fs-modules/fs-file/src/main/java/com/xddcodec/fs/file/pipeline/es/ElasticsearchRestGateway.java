@@ -249,6 +249,284 @@ public class ElasticsearchRestGateway {
         return objectMapper.readTree(resp.body()).path("count").asLong(0L);
     }
 
+    /**
+     * M5: 下推行级 ACL（workspace_id + is_deleted=false + tree_path 前缀 + suffix）执行 BM25 全文召回与 search_after 游标分页。
+     */
+    public Bm25SearchPage searchChildByBm25(
+            String queryText,
+            AclFilter filter,
+            int size,
+            List<Object> searchAfter
+    ) {
+        if (!properties.isEnabled() || filter == null || filter.workspaceId() == null || filter.workspaceId().isBlank()) {
+            return new Bm25SearchPage(List.of(), null);
+        }
+        if (queryText == null || queryText.isBlank()) {
+            return new Bm25SearchPage(List.of(), null);
+        }
+        ensureIndicesExist();
+
+        Map<String, Object> multiMatch = new LinkedHashMap<>();
+        multiMatch.put("query", queryText.trim());
+        multiMatch.put("fields", List.of("content^2.0", "section_title^3.0", "file_name^2.5"));
+        multiMatch.put("type", "best_fields");
+
+        Map<String, Object> boolQuery = new LinkedHashMap<>();
+        boolQuery.put("must", List.of(Map.of("multi_match", multiMatch)));
+        boolQuery.put("filter", buildAclFilterClauses(filter));
+
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("size", Math.max(1, Math.min(size, 200)));
+        body.put("query", Map.of("bool", boolQuery));
+        body.put("sort", List.of(
+                Map.of("_score", Map.of("order", "desc")),
+                Map.of("chunk_id", Map.of("order", "asc"))
+        ));
+        if (searchAfter != null && searchAfter.size() == 2) {
+            body.put("search_after", searchAfter);
+        }
+        body.put("highlight", Map.of(
+                "pre_tags", List.of("<em>"),
+                "post_tags", List.of("</em>"),
+                "fields", Map.of(
+                        "content", Map.of("fragment_size", 180, "number_of_fragments", 2),
+                        "section_title", Map.of("number_of_fragments", 0)
+                )
+        ));
+        body.put("_source", CHILD_SEARCH_SOURCE_FIELDS);
+
+        HttpResponse<String> resp = send("POST", "/" + properties.getChildIndex() + "/_search", toJson(body), "application/json");
+        if (resp.statusCode() < 200 || resp.statusCode() >= 300) {
+            throw new IllegalStateException("ES BM25 search HTTP " + resp.statusCode() + ": " + truncate(resp.body(), 300));
+        }
+        return parseChildSearchPage(resp.body());
+    }
+
+    /**
+     * M5: 使用 ES 8 原生 knn.filter 在 HNSW 图遍历前置下推行级 ACL，杜绝后置权限过滤导致的 Top-K 截断漏检。
+     */
+    public List<EsChildHit> searchChildByKnn(
+            float[] queryVector,
+            AclFilter filter,
+            int k,
+            int numCandidates
+    ) {
+        if (!properties.isEnabled() || queryVector == null || queryVector.length != properties.getVectorDims()) {
+            return List.of();
+        }
+        if (filter == null || filter.workspaceId() == null || filter.workspaceId().isBlank()) {
+            return List.of();
+        }
+        ensureIndicesExist();
+
+        int safeK = Math.max(1, Math.min(k, 200));
+        int safeCandidates = Math.max(safeK, Math.min(numCandidates, 1000));
+
+        Map<String, Object> knn = new LinkedHashMap<>();
+        knn.put("field", "embedding");
+        knn.put("query_vector", toDoubleList(queryVector));
+        knn.put("k", safeK);
+        knn.put("num_candidates", safeCandidates);
+        knn.put("filter", Map.of("bool", Map.of("filter", buildAclFilterClauses(filter))));
+
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("size", safeK);
+        // ES 8 cosine similarity maps cos in [-1,1] to _score = (1 + cos) / 2;
+        // 0.56 corresponds to cos >= 0.12, filtering out near-orthogonal noise documents.
+        body.put("min_score", 0.56d);
+        body.put("knn", knn);
+        body.put("_source", CHILD_SEARCH_SOURCE_FIELDS);
+
+        HttpResponse<String> resp = send("POST", "/" + properties.getChildIndex() + "/_search", toJson(body), "application/json");
+        if (resp.statusCode() < 200 || resp.statusCode() >= 300) {
+            throw new IllegalStateException("ES kNN search HTTP " + resp.statusCode() + ": " + truncate(resp.body(), 300));
+        }
+        return parseChildSearchPage(resp.body()).hits();
+    }
+
+    /**
+     * M5: 按 parent_id 批量回填父块完整章节与整表上下文，并在内存侧二次校验 workspace_id 与 is_deleted 防线。
+     */
+    public Map<String, EsParentChunk> mgetParentChunks(List<String> parentIds, String expectedWorkspaceId) {
+        if (!properties.isEnabled() || parentIds == null || parentIds.isEmpty()) {
+            return Map.of();
+        }
+        ensureIndicesExist();
+        List<String> distinctIds = parentIds.stream()
+                .filter(id -> id != null && !id.isBlank())
+                .distinct()
+                .toList();
+        if (distinctIds.isEmpty()) {
+            return Map.of();
+        }
+        Map<String, Object> body = Map.of("ids", distinctIds);
+        HttpResponse<String> resp = send("POST", "/" + properties.getParentIndex() + "/_mget", toJson(body), "application/json");
+        if (resp.statusCode() < 200 || resp.statusCode() >= 300) {
+            throw new IllegalStateException("ES parent _mget HTTP " + resp.statusCode() + ": " + truncate(resp.body(), 300));
+        }
+        JsonNode docs = objectMapper.readTree(resp.body()).path("docs");
+        Map<String, EsParentChunk> result = new LinkedHashMap<>();
+        if (docs.isArray()) {
+            for (JsonNode doc : docs) {
+                if (!doc.path("found").asBoolean(false)) {
+                    continue;
+                }
+                JsonNode src = doc.path("_source");
+                String ws = src.path("workspace_id").asText("");
+                boolean deleted = src.path("is_deleted").asBoolean(false);
+                if (deleted) {
+                    continue;
+                }
+                if (expectedWorkspaceId != null && !expectedWorkspaceId.isBlank() && !expectedWorkspaceId.equals(ws)) {
+                    continue;
+                }
+                String parentId = src.path("parent_id").asText(doc.path("_id").asText(""));
+                result.put(parentId, new EsParentChunk(
+                        parentId,
+                        src.path("file_id").asText(""),
+                        ws,
+                        src.path("tree_path").asText(""),
+                        src.path("file_name").asText(""),
+                        src.path("section_title").asText(""),
+                        src.path("page_start").asInt(1),
+                        src.path("page_end").asInt(1),
+                        src.path("has_table").asBoolean(false),
+                        src.path("token_count").asInt(0),
+                        src.path("content").asText("")
+                ));
+            }
+        }
+        return result;
+    }
+
+    private static final List<String> CHILD_SEARCH_SOURCE_FIELDS = List.of(
+            "chunk_id", "parent_id", "file_id", "workspace_id", "tree_path", "is_deleted",
+            "file_name", "suffix", "section_title", "page_no", "chunk_index", "token_count",
+            "content_md5", "content", "embedding"
+    );
+
+    private List<Map<String, Object>> buildAclFilterClauses(AclFilter filter) {
+        List<Map<String, Object>> clauses = new ArrayList<>();
+        clauses.add(Map.of("term", Map.of("workspace_id", filter.workspaceId())));
+        clauses.add(Map.of("term", Map.of("is_deleted", false)));
+
+        if (filter.allowedTreePathPrefixes() != null && !filter.allowedTreePathPrefixes().isEmpty()) {
+            List<Map<String, Object>> prefixClauses = new ArrayList<>();
+            for (String rawPrefix : filter.allowedTreePathPrefixes()) {
+                if (rawPrefix == null || rawPrefix.isBlank()) {
+                    continue;
+                }
+                String normalized = rawPrefix.endsWith("/") ? rawPrefix : rawPrefix + "/";
+                prefixClauses.add(Map.of("prefix", Map.of("tree_path", normalized)));
+            }
+            if (!prefixClauses.isEmpty()) {
+                clauses.add(Map.of("bool", Map.of(
+                        "should", prefixClauses,
+                        "minimum_should_match", 1
+                )));
+            }
+        }
+
+        if (filter.suffixes() != null && !filter.suffixes().isEmpty()) {
+            List<String> cleaned = filter.suffixes().stream()
+                    .filter(s -> s != null && !s.isBlank())
+                    .map(s -> s.trim().toLowerCase())
+                    .distinct()
+                    .toList();
+            if (!cleaned.isEmpty()) {
+                clauses.add(Map.of("terms", Map.of("suffix", cleaned)));
+            }
+        }
+        return clauses;
+    }
+
+    private Bm25SearchPage parseChildSearchPage(String responseBody) {
+        JsonNode hitsArray = objectMapper.readTree(responseBody).path("hits").path("hits");
+        List<EsChildHit> hits = new ArrayList<>();
+        List<Object> lastSort = null;
+        if (hitsArray.isArray()) {
+            for (JsonNode hit : hitsArray) {
+                JsonNode src = hit.path("_source");
+                double score = hit.path("_score").isNumber() ? hit.path("_score").asDouble() : 0.0d;
+                String highlightSnippet = extractHighlight(hit.path("highlight"));
+                float[] embedding = parseEmbedding(src.path("embedding"));
+                List<Object> sortValues = parseSortValues(hit.path("sort"));
+                if (sortValues != null) {
+                    lastSort = sortValues;
+                }
+                hits.add(new EsChildHit(
+                        src.path("chunk_id").asText(hit.path("_id").asText("")),
+                        src.path("parent_id").asText(""),
+                        src.path("file_id").asText(""),
+                        src.path("workspace_id").asText(""),
+                        src.path("tree_path").asText(""),
+                        src.path("file_name").asText(""),
+                        src.path("suffix").asText(""),
+                        src.path("section_title").asText(""),
+                        src.path("page_no").asInt(1),
+                        src.path("chunk_index").asInt(0),
+                        src.path("content_md5").asText(""),
+                        src.path("content").asText(""),
+                        highlightSnippet,
+                        score,
+                        embedding,
+                        sortValues
+                ));
+            }
+        }
+        return new Bm25SearchPage(hits, lastSort);
+    }
+
+    private static String extractHighlight(JsonNode highlightNode) {
+        if (highlightNode == null || highlightNode.isMissingNode() || highlightNode.isNull()) {
+            return null;
+        }
+        JsonNode contentFrags = highlightNode.path("content");
+        if (contentFrags.isArray() && !contentFrags.isEmpty()) {
+            StringBuilder sb = new StringBuilder();
+            for (int i = 0; i < contentFrags.size(); i++) {
+                if (i > 0) {
+                    sb.append(" ... ");
+                }
+                sb.append(contentFrags.get(i).asText(""));
+            }
+            return sb.toString();
+        }
+        JsonNode titleFrags = highlightNode.path("section_title");
+        if (titleFrags.isArray() && !titleFrags.isEmpty()) {
+            return titleFrags.get(0).asText("");
+        }
+        return null;
+    }
+
+    private static float[] parseEmbedding(JsonNode embNode) {
+        if (embNode == null || !embNode.isArray() || embNode.isEmpty()) {
+            return null;
+        }
+        float[] vec = new float[embNode.size()];
+        for (int i = 0; i < embNode.size(); i++) {
+            vec[i] = (float) embNode.get(i).asDouble();
+        }
+        return vec;
+    }
+
+    private static List<Object> parseSortValues(JsonNode sortNode) {
+        if (sortNode == null || !sortNode.isArray() || sortNode.isEmpty()) {
+            return null;
+        }
+        List<Object> values = new ArrayList<>(sortNode.size());
+        for (JsonNode n : sortNode) {
+            if (n.isNumber()) {
+                values.add(n.asDouble());
+            } else if (n.isTextual()) {
+                values.add(n.asText());
+            } else {
+                values.add(n.toString());
+            }
+        }
+        return values;
+    }
+
     private void createIndexIfAbsent(String indexName, Map<String, Object> mappingBody) {
         HttpResponse<String> head = send("HEAD", "/" + indexName, null, "application/json");
         if (head.statusCode() == 200) {
@@ -376,6 +654,58 @@ public class ElasticsearchRestGateway {
             int chunkIndex,
             String content,
             float[] embedding
+    ) {
+    }
+
+    public record AclFilter(
+            String workspaceId,
+            List<String> allowedTreePathPrefixes,
+            List<String> suffixes
+    ) {
+        public AclFilter {
+            allowedTreePathPrefixes = allowedTreePathPrefixes != null ? List.copyOf(allowedTreePathPrefixes) : List.of();
+            suffixes = suffixes != null ? List.copyOf(suffixes) : List.of();
+        }
+    }
+
+    public record EsChildHit(
+            String chunkId,
+            String parentId,
+            String fileId,
+            String workspaceId,
+            String treePath,
+            String fileName,
+            String suffix,
+            String sectionTitle,
+            int pageNo,
+            int chunkIndex,
+            String contentMd5,
+            String content,
+            String highlight,
+            double score,
+            float[] embedding,
+            List<Object> sortValues
+    ) {
+    }
+
+    public record Bm25SearchPage(
+            List<EsChildHit> hits,
+            List<Object> nextSearchAfter
+    ) {
+    }
+
+    public record EsParentChunk(
+            String parentId,
+            String fileId,
+            String workspaceId,
+            String treePath,
+            String fileName,
+            String sectionTitle,
+            int pageStart,
+            int pageEnd,
+            boolean hasTable,
+            int tokenCount,
+            String content
     ) {
     }
 }

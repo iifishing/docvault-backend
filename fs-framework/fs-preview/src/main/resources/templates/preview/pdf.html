@@ -45,10 +45,46 @@
             flex-shrink: 0;
         }
 
+        .file-meta {
+            display: flex;
+            align-items: center;
+            gap: 10px;
+            min-width: 0;
+        }
+
         .file-name {
             font-size: 14px;
             opacity: 0.9;
             text-shadow: 0 1px 2px rgba(0,0,0,0.5);
+            overflow: hidden;
+            text-overflow: ellipsis;
+            white-space: nowrap;
+        }
+
+        .page-badge {
+            display: none;
+            align-items: center;
+            padding: 2px 8px;
+            border-radius: 999px;
+            background: rgba(22, 93, 255, 0.25);
+            border: 1px solid rgba(22, 93, 255, 0.55);
+            color: #93c5fd;
+            font-size: 12px;
+            font-weight: 500;
+            flex-shrink: 0;
+        }
+
+        .page-badge.visible {
+            display: inline-flex;
+        }
+
+        body.embed-mode .header {
+            height: 36px;
+            padding: 0 12px;
+        }
+
+        body.embed-mode .close-btn {
+            display: none;
         }
 
         .close-btn {
@@ -121,7 +157,10 @@
 </head>
 <body>
 <div class="header">
-    <span class="file-name" th:text="${fileName}">文件名</span>
+    <div class="file-meta">
+        <span class="file-name" th:text="${fileName}">文件名</span>
+        <span class="page-badge" id="page-badge">P.1</span>
+    </div>
     <div class="close-btn" onclick="window.close()" title="关闭">
         <svg width="24" height="24" viewBox="0 0 48 48" fill="none">
             <path d="M14 14L34 34" stroke="white" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
@@ -146,9 +185,78 @@
 
     const iframe = document.getElementById('pdf-iframe');
     const loading = document.getElementById('loading');
+    const pageBadge = document.getElementById('page-badge');
+
+    // M5: 解析 URL ?page=N 与 ?embed=1，支持引用角标直达 PDF 指定页及同源 postMessage 实时跳页
+    const urlParams = new URLSearchParams(window.location.search);
+    const rawPage = parseInt(urlParams.get('page') || '', 10);
+    let targetPage = Number.isInteger(rawPage) && rawPage > 0 ? rawPage : null;
+    if (urlParams.get('embed') === '1' || urlParams.get('embed') === 'true') {
+        document.body.classList.add('embed-mode');
+    }
+
+    function updatePageBadge(pageNum) {
+        if (pageBadge && Number.isInteger(pageNum) && pageNum > 0) {
+            pageBadge.textContent = 'P.' + pageNum;
+            pageBadge.classList.add('visible');
+        }
+    }
+
+    function buildViewerUrl(fileTargetUrl) {
+        const hash = targetPage ? ('#page=' + targetPage) : '';
+        return viewerPath + '?file=' + encodeURIComponent(fileTargetUrl) + hash;
+    }
+
+    function jumpToPdfPage(pageNum) {
+        const parsed = parseInt(pageNum, 10);
+        if (!Number.isInteger(parsed) || parsed < 1) {
+            return;
+        }
+        targetPage = parsed;
+        updatePageBadge(parsed);
+        try {
+            const win = iframe.contentWindow;
+            const app = win && win.PDFViewerApplication;
+            if (app && app.pdfViewer) {
+                app.page = parsed;
+                return;
+            }
+            if (win && win.location) {
+                win.location.hash = 'page=' + parsed;
+            }
+        } catch (err) {
+            console.warn('PDF.js 跳页回退:', err);
+        }
+    }
+
+    window.addEventListener('message', (event) => {
+        if (event.origin && event.origin !== window.location.origin) {
+            return;
+        }
+        const data = event.data;
+        if (data && data.type === 'DOCVAULT_PDF_GOTO_PAGE' && data.page) {
+            jumpToPdfPage(data.page);
+        }
+    });
+
+    if (targetPage) {
+        updatePageBadge(targetPage);
+    }
 
     // 大文件阈值：50MB
     const MAX_BLOB_SIZE = 50 * 1024 * 1024;
+
+    function attachIframeLoadedHandler() {
+        iframe.onload = function () {
+            setTimeout(() => {
+                loading.style.display = 'none';
+                iframe.classList.add('loaded');
+                if (targetPage) {
+                    jumpToPdfPage(targetPage);
+                }
+            }, 350);
+        };
+    }
 
     // 使用 Blob 方式加载 PDF，避免 IDM 等下载工具拦截
     async function loadPdfWithBlob() {
@@ -176,16 +284,9 @@
             // 创建 Blob URL（这个URL不会被下载工具拦截）
             const blobUrl = URL.createObjectURL(blob);
 
-            // 使用 Blob URL 加载 PDF
-            iframe.src = `${viewerPath}?file=${encodeURIComponent(blobUrl)}`;
-
-            // iframe 加载完成后隐藏 loading
-            iframe.onload = function () {
-                setTimeout(() => {
-                    loading.style.display = 'none';
-                    iframe.classList.add('loaded');
-                }, 500);
-            };
+            // 使用 Blob URL 加载 PDF 并透传 #page=N
+            attachIframeLoadedHandler();
+            iframe.src = buildViewerUrl(blobUrl);
 
         } catch (error) {
             console.error('PDF 加载失败:', error);
@@ -205,13 +306,8 @@
         if (fileSize > MAX_BLOB_SIZE) {
             // 大文件直接使用URL，不用Blob（避免内存溢出）
             console.log('大文件（' + (fileSize / 1024 / 1024).toFixed(2) + 'MB），使用直接加载方式');
-            iframe.src = `${viewerPath}?file=${encodeURIComponent(streamUrl)}`;
-            iframe.onload = function () {
-                setTimeout(() => {
-                    loading.style.display = 'none';
-                    iframe.classList.add('loaded');
-                }, 500);
-            };
+            attachIframeLoadedHandler();
+            iframe.src = buildViewerUrl(streamUrl);
         } else {
             // 小文件使用Blob方式（防止IDM拦截）
             console.log('小文件（' + (fileSize / 1024 / 1024).toFixed(2) + 'MB），使用Blob加载方式');

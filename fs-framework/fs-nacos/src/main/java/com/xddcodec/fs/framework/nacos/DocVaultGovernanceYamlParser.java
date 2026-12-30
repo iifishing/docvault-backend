@@ -68,7 +68,14 @@ public final class DocVaultGovernanceYamlParser {
                 asDouble(ragMap, "bm25Weight", ragDefaults.bm25Weight()),
                 asDouble(ragMap, "vectorWeight", ragDefaults.vectorWeight()),
                 asDouble(ragMap, "semanticCacheThreshold", ragDefaults.semanticCacheThreshold()),
-                asBoolean(ragMap, "llmDegradeToKeywordOnly", ragDefaults.llmDegradeToKeywordOnly())
+                asBoolean(ragMap, "llmDegradeToKeywordOnly", ragDefaults.llmDegradeToKeywordOnly()),
+                asInt(ragMap, "rrfK", ragDefaults.rrfK()),
+                asInt(ragMap, "topK", ragDefaults.topK()),
+                asInt(ragMap, "candidateMultiplier", ragDefaults.candidateMultiplier()),
+                asBoolean(ragMap, "semanticCacheEnabled", ragDefaults.semanticCacheEnabled()),
+                asInt(ragMap, "semanticCacheTtlSeconds", ragDefaults.semanticCacheTtlSeconds()),
+                asBoolean(ragMap, "queryRewriteEnabled", ragDefaults.queryRewriteEnabled()),
+                asInt(ragMap, "maxSubQueries", ragDefaults.maxSubQueries())
         );
 
         Map<?, ?> pipelineMap = asSection(rootMap, "pipeline");
