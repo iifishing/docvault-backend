@@ -54,6 +54,28 @@ spring:
       time-to-live: 3600000
       # 缓存null值，防止缓存穿透
       cache-null-values: true
+  kafka:
+    bootstrap-servers: ${KAFKA_BOOTSTRAP_SERVERS:127.0.0.1:19092}
+    producer:
+      acks: all
+      retries: 3
+      key-serializer: org.apache.kafka.common.serialization.StringSerializer
+      value-serializer: org.apache.kafka.common.serialization.StringSerializer
+      properties:
+        enable.idempotence: true
+        max.block.ms: 3000
+        request.timeout.ms: 3000
+        delivery.timeout.ms: 6000
+    consumer:
+      group-id: docvault-doc-pipeline-cg
+      auto-offset-reset: earliest
+      enable-auto-commit: false
+      key-deserializer: org.apache.kafka.common.serialization.StringDeserializer
+      value-deserializer: org.apache.kafka.common.serialization.StringDeserializer
+    listener:
+      ack-mode: manual_immediate
+      auto-startup: ${DOCVAULT_KAFKA_LISTENER_AUTO_STARTUP:true}
+      missing-topics-fatal: false
 
 fs:
   # 前端地址
@@ -114,6 +136,33 @@ docvault:
       api-key: ${DOCVAULT_DLP_LLM_API_KEY:}
       model: ${DOCVAULT_DLP_LLM_MODEL:gpt-4o-mini}
       timeout-ms: ${DOCVAULT_DLP_LLM_TIMEOUT_MS:2500}
+  kafka:
+    enabled: ${DOCVAULT_KAFKA_ENABLED:true}
+    document-events-topic: ${DOCVAULT_KAFKA_DOC_TOPIC:docvault.document.events}
+    document-dlt-topic: ${DOCVAULT_KAFKA_DOC_DLT_TOPIC:docvault.document.events.dlt}
+    collection-dedup-topic: ${DOCVAULT_KAFKA_DEDUP_TOPIC:docvault.collection.dedup}
+    share-telemetry-topic: ${DOCVAULT_KAFKA_TELEMETRY_TOPIC:docvault.share.telemetry}
+    share-telemetry-enabled: ${DOCVAULT_KAFKA_TELEMETRY_ENABLED:true}
+  outbox:
+    enabled: ${DOCVAULT_OUTBOX_ENABLED:true}
+    poll-interval-ms: ${DOCVAULT_OUTBOX_POLL_MS:1000}
+    batch-size: ${DOCVAULT_OUTBOX_BATCH_SIZE:50}
+    max-retries: ${DOCVAULT_OUTBOX_MAX_RETRIES:5}
+  es:
+    enabled: ${DOCVAULT_ES_ENABLED:true}
+    base-url: ${DOCVAULT_ES_URL:http://127.0.0.1:19200}
+    child-index: ${DOCVAULT_ES_CHILD_INDEX:docvault_child_chunks}
+    parent-index: ${DOCVAULT_ES_PARENT_INDEX:docvault_parent_chunks}
+    vector-dims: ${DOCVAULT_AI_VECTOR_DIMS:256}
+    timeout-ms: ${DOCVAULT_ES_TIMEOUT_MS:5000}
+  ai:
+    enabled: ${DOCVAULT_AI_ENABLED:false}
+    base-url: ${DOCVAULT_AI_BASE_URL:https://api.openai.com/v1}
+    api-key: ${DOCVAULT_AI_API_KEY:}
+    chat-model: ${DOCVAULT_AI_CHAT_MODEL:gpt-4o-mini}
+    embedding-model: ${DOCVAULT_AI_EMBEDDING_MODEL:text-embedding-3-small}
+    embedding-dims: ${DOCVAULT_AI_VECTOR_DIMS:256}
+    timeout-ms: ${DOCVAULT_AI_TIMEOUT_MS:6000}
 
 mybatis-flex:
   # sql审计

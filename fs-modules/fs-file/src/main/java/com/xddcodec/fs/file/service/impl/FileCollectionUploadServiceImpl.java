@@ -17,6 +17,8 @@ import com.xddcodec.fs.file.domain.vo.CheckUploadResultVO;
 import com.xddcodec.fs.file.domain.vo.FileCollectionUploadContext;
 import com.xddcodec.fs.file.enums.TransferTaskStatus;
 import com.xddcodec.fs.file.enums.TransferTaskType;
+import com.xddcodec.fs.file.pipeline.outbox.DocumentParseStatus;
+import com.xddcodec.fs.file.pipeline.outbox.OutboxEventService;
 import com.xddcodec.fs.file.mapper.FileTransferTaskMapper;
 import com.xddcodec.fs.file.mapper.FileCollectionSubmissionMapper;
 import com.xddcodec.fs.file.service.FileCollectionService;
@@ -81,6 +83,9 @@ public class FileCollectionUploadServiceImpl implements FileCollectionUploadServ
 
     @Autowired(required = false)
     private WorkspaceQuotaService workspaceQuotaService;
+
+    @Autowired(required = false)
+    private OutboxEventService outboxEventService;
 
     @Override
     @Transactional(rollbackFor = Exception.class)
@@ -395,6 +400,15 @@ public class FileCollectionUploadServiceImpl implements FileCollectionUploadServ
         fileCollectionService.recordUploadedFile(
                 task.getCollectionId(), task.getCollectionSubmissionId(), task.getFileSize());
         FileCollectionSubmission submission = authorized.context().getSubmission();
+        // M4: 同事务写入收集箱文件解析与查重 Outbox 事件
+        if (outboxEventService != null) {
+            outboxEventService.enqueueCollectionFileUploaded(
+                    fileInfo,
+                    task.getCollectionId(),
+                    task.getCollectionSubmissionId(),
+                    submission.getSubmitterName()
+            );
+        }
         operationLogService.recordSuccessAs(
                 task.getWorkspaceId(),
                 "collection:" + submission.getId(),
@@ -431,6 +445,7 @@ public class FileCollectionUploadServiceImpl implements FileCollectionUploadServ
         fileInfo.setUploadTime(now);
         fileInfo.setUpdateTime(now);
         fileInfo.setIsDeleted(false);
+        fileInfo.setParseStatus(DocumentParseStatus.UPLOADED);
         return fileInfo;
     }
 

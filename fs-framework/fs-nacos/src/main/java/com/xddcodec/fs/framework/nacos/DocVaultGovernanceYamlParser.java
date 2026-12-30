@@ -71,7 +71,22 @@ public final class DocVaultGovernanceYamlParser {
                 asBoolean(ragMap, "llmDegradeToKeywordOnly", ragDefaults.llmDegradeToKeywordOnly())
         );
 
-        return new DocVaultGovernanceProperties(transfer, quota, share, rag);
+        Map<?, ?> pipelineMap = asSection(rootMap, "pipeline");
+        var pipelineDefaults = defaults.pipeline();
+        var pipeline = new DocVaultGovernanceProperties.PipelineGovernance(
+                asInt(pipelineMap, "outboxBatchSize", pipelineDefaults.outboxBatchSize()),
+                asLong(pipelineMap, "outboxPollIntervalMs", pipelineDefaults.outboxPollIntervalMs()),
+                asInt(pipelineMap, "outboxMaxRetries", pipelineDefaults.outboxMaxRetries()),
+                asInt(pipelineMap, "childChunkTargetTokens", pipelineDefaults.childChunkTargetTokens()),
+                asInt(pipelineMap, "childChunkOverlapTokens", pipelineDefaults.childChunkOverlapTokens()),
+                asInt(pipelineMap, "parentChunkMaxTokens", pipelineDefaults.parentChunkMaxTokens()),
+                asInt(pipelineMap, "simhashHammingThreshold", pipelineDefaults.simhashHammingThreshold()),
+                asDouble(pipelineMap, "vectorCosineHighThreshold", pipelineDefaults.vectorCosineHighThreshold()),
+                asDouble(pipelineMap, "vectorCosineMediumThreshold", pipelineDefaults.vectorCosineMediumThreshold()),
+                asBoolean(pipelineMap, "collectionAutoRenameEnabled", pipelineDefaults.collectionAutoRenameEnabled())
+        );
+
+        return new DocVaultGovernanceProperties(transfer, quota, share, rag, pipeline);
     }
 
     private static Map<?, ?> asSection(Map<?, ?> parent, String key) {

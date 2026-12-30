@@ -9,6 +9,8 @@ import com.mybatisflex.core.query.QueryCondition;
 import com.mybatisflex.core.query.QueryWrapper;
 import com.mybatisflex.core.update.UpdateChain;
 import com.xddcodec.fs.file.domain.FileInfo;
+import com.xddcodec.fs.file.pipeline.outbox.DocumentEventTypes;
+import com.xddcodec.fs.file.pipeline.outbox.OutboxEventService;
 import com.xddcodec.fs.file.domain.qry.FileRecycleQry;
 import com.xddcodec.fs.file.domain.table.FileInfoTableDef;
 import com.xddcodec.fs.file.domain.vo.FileRecycleVO;
@@ -59,6 +61,9 @@ public class FileRecycleServiceImpl implements FileRecycleService {
     private final FileObjectReferenceService objectReferenceService;
 
     private final ObjectProvider<WorkspaceQuotaService> workspaceQuotaServiceProvider;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private OutboxEventService outboxEventService;
 
     @Override
     public PageResult<FileRecycleVO> getRecyclePages(FileRecycleQry qry) {
@@ -141,6 +146,12 @@ public class FileRecycleServiceImpl implements FileRecycleService {
             restoreScope = restoreScope.or(FILE_INFO.TREE_PATH.likeRaw(prefix + "%"));
         }
 
+        List<FileInfo> filesToRestore = outboxEventService == null ? List.of() : fileInfoService.list(new QueryWrapper()
+                .where(FILE_INFO.WORKSPACE_ID.eq(workspaceId))
+                .and(FILE_INFO.IS_DELETED.eq(true))
+                .and(FILE_INFO.IS_DIR.eq(false))
+                .and(restoreScope));
+
         UpdateChain.of(FileInfo.class)
                 .set(FileInfo::getIsDeleted, false)
                 .set(FileInfo::getDeletedTime, null)
@@ -148,6 +159,13 @@ public class FileRecycleServiceImpl implements FileRecycleService {
                 .and(FILE_INFO.IS_DELETED.eq(true))
                 .and(restoreScope)
                 .update();
+
+        if (outboxEventService != null) {
+            for (FileInfo restored : filesToRestore) {
+                restored.setIsDeleted(false);
+                outboxEventService.enqueueFileLifecycleEvent(restored, DocumentEventTypes.FILE_RESTORED);
+            }
+        }
 
         log.info("工作空间 {} 恢复文件/文件夹（含祖先及目录子树），选定 {} 项", workspaceId, selectedDeleted.size());
     }
@@ -209,6 +227,14 @@ public class FileRecycleServiceImpl implements FileRecycleService {
                 .sum();
 
         fileInfoService.removeByIds(allFileIds);
+
+        if (outboxEventService != null) {
+            for (FileInfo removed : allFiles) {
+                if (!Boolean.TRUE.equals(removed.getIsDir())) {
+                    outboxEventService.enqueueFileLifecycleEvent(removed, DocumentEventTypes.FILE_PERMANENTLY_DELETED);
+                }
+            }
+        }
 
         // M2: 回收站彻底删除后幂等退还工作空间已实扣存储容量
         WorkspaceQuotaService quotaService = workspaceQuotaServiceProvider.getIfAvailable();

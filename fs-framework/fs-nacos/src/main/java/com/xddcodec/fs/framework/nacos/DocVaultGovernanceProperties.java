@@ -9,7 +9,8 @@ public record DocVaultGovernanceProperties(
         TransferGovernance transfer,
         QuotaGovernance quota,
         ShareGovernance share,
-        RagGovernance rag
+        RagGovernance rag,
+        PipelineGovernance pipeline
 ) {
 
     public DocVaultGovernanceProperties {
@@ -17,6 +18,16 @@ public record DocVaultGovernanceProperties(
         quota = quota != null ? quota : QuotaGovernance.defaults();
         share = share != null ? share : ShareGovernance.defaults();
         rag = rag != null ? rag : RagGovernance.defaults();
+        pipeline = pipeline != null ? pipeline : PipelineGovernance.defaults();
+    }
+
+    public DocVaultGovernanceProperties(
+            TransferGovernance transfer,
+            QuotaGovernance quota,
+            ShareGovernance share,
+            RagGovernance rag
+    ) {
+        this(transfer, quota, share, rag, PipelineGovernance.defaults());
     }
 
     public static DocVaultGovernanceProperties defaults() {
@@ -24,7 +35,8 @@ public record DocVaultGovernanceProperties(
                 TransferGovernance.defaults(),
                 QuotaGovernance.defaults(),
                 ShareGovernance.defaults(),
-                RagGovernance.defaults()
+                RagGovernance.defaults(),
+                PipelineGovernance.defaults()
         );
     }
 
@@ -50,6 +62,17 @@ public record DocVaultGovernanceProperties(
                   vectorWeight: 0.6
                   semanticCacheThreshold: 0.92
                   llmDegradeToKeywordOnly: false
+                pipeline:
+                  outboxBatchSize: 50
+                  outboxPollIntervalMs: 1000
+                  outboxMaxRetries: 5
+                  childChunkTargetTokens: 200
+                  childChunkOverlapTokens: 30
+                  parentChunkMaxTokens: 1200
+                  simhashHammingThreshold: 6
+                  vectorCosineHighThreshold: 0.88
+                  vectorCosineMediumThreshold: 0.78
+                  collectionAutoRenameEnabled: false
                 """;
     }
 
@@ -140,6 +163,39 @@ public record DocVaultGovernanceProperties(
     ) {
         public static RagGovernance defaults() {
             return new RagGovernance(0.4d, 0.6d, 0.92d, false);
+        }
+    }
+
+    public record PipelineGovernance(
+            int outboxBatchSize,
+            long outboxPollIntervalMs,
+            int outboxMaxRetries,
+            int childChunkTargetTokens,
+            int childChunkOverlapTokens,
+            int parentChunkMaxTokens,
+            int simhashHammingThreshold,
+            double vectorCosineHighThreshold,
+            double vectorCosineMediumThreshold,
+            boolean collectionAutoRenameEnabled
+    ) {
+        public PipelineGovernance {
+            outboxBatchSize = outboxBatchSize > 0 ? Math.min(outboxBatchSize, 500) : 50;
+            outboxPollIntervalMs = outboxPollIntervalMs >= 200 ? outboxPollIntervalMs : 1000L;
+            outboxMaxRetries = outboxMaxRetries > 0 ? Math.min(outboxMaxRetries, 20) : 5;
+            childChunkTargetTokens = childChunkTargetTokens >= 50 ? childChunkTargetTokens : 200;
+            childChunkOverlapTokens = (childChunkOverlapTokens >= 0 && childChunkOverlapTokens < childChunkTargetTokens)
+                    ? childChunkOverlapTokens : 30;
+            parentChunkMaxTokens = parentChunkMaxTokens >= childChunkTargetTokens ? parentChunkMaxTokens : 1200;
+            simhashHammingThreshold = (simhashHammingThreshold >= 0 && simhashHammingThreshold <= 32)
+                    ? simhashHammingThreshold : 6;
+            vectorCosineHighThreshold = (vectorCosineHighThreshold > 0 && vectorCosineHighThreshold <= 1.0d)
+                    ? vectorCosineHighThreshold : 0.88d;
+            vectorCosineMediumThreshold = (vectorCosineMediumThreshold > 0 && vectorCosineMediumThreshold < vectorCosineHighThreshold)
+                    ? vectorCosineMediumThreshold : 0.78d;
+        }
+
+        public static PipelineGovernance defaults() {
+            return new PipelineGovernance(50, 1000L, 5, 200, 30, 1200, 6, 0.88d, 0.78d, false);
         }
     }
 }
