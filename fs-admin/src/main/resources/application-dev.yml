@@ -99,6 +99,21 @@ docvault:
     data-id: ${DOCVAULT_NACOS_DATA_ID:docvault-governance.yaml}
     group: ${DOCVAULT_NACOS_GROUP:DOCVAULT_GROUP}
     seed-default-if-absent: true
+  preview:
+    cache:
+      enabled: ${DOCVAULT_PREVIEW_CACHE_ENABLED:true}
+      minio-endpoint: ${DOCVAULT_MINIO_ENDPOINT:http://127.0.0.1:19000}
+      minio-access-key: ${DOCVAULT_MINIO_ACCESS_KEY:minioadmin}
+      minio-secret-key: ${DOCVAULT_MINIO_SECRET_KEY:docvault123}
+      minio-bucket: ${DOCVAULT_PREVIEW_BUCKET:docvault-preview}
+      local-fallback-dir: ${java.io.tmpdir}/docvault-preview-cache
+  dlp:
+    llm:
+      enabled: ${DOCVAULT_DLP_LLM_ENABLED:false}
+      base-url: ${DOCVAULT_DLP_LLM_BASE_URL:https://api.openai.com/v1}
+      api-key: ${DOCVAULT_DLP_LLM_API_KEY:}
+      model: ${DOCVAULT_DLP_LLM_MODEL:gpt-4o-mini}
+      timeout-ms: ${DOCVAULT_DLP_LLM_TIMEOUT_MS:2500}
 
 mybatis-flex:
   # sql审计

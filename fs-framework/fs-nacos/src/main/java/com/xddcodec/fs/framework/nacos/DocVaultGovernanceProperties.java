@@ -76,16 +76,59 @@ public record DocVaultGovernanceProperties(
             int verifyCodeMaxAttemptsPerMin,
             boolean dlpScanEnabled,
             double dlpEntropyThreshold,
-            List<String> dlpBlockedPrefixes
+            List<String> dlpBlockedPrefixes,
+            List<String> dlpSensitiveKeywords,
+            boolean dlpLlmDisambiguationEnabled,
+            int shareCacheLocalTtlSeconds
     ) {
+        public static final List<String> DEFAULT_BLOCKED_PREFIXES = List.of("AKIA", "LTAI", "sk-");
+        public static final List<String> DEFAULT_SENSITIVE_KEYWORDS = List.of(
+                "BEGIN PRIVATE KEY",
+                "BEGIN RSA PRIVATE KEY",
+                "jdbc:mysql://",
+                "redis://",
+                "mongodb://"
+        );
+
         public ShareGovernance {
+            verifyCodeMaxAttemptsPerMin = verifyCodeMaxAttemptsPerMin > 0 ? verifyCodeMaxAttemptsPerMin : 5;
+            dlpEntropyThreshold = dlpEntropyThreshold > 0 ? dlpEntropyThreshold : 4.2d;
             dlpBlockedPrefixes = dlpBlockedPrefixes != null
                     ? List.copyOf(dlpBlockedPrefixes)
-                    : List.of("AKIA", "LTAI", "sk-");
+                    : DEFAULT_BLOCKED_PREFIXES;
+            dlpSensitiveKeywords = dlpSensitiveKeywords != null
+                    ? List.copyOf(dlpSensitiveKeywords)
+                    : DEFAULT_SENSITIVE_KEYWORDS;
+            shareCacheLocalTtlSeconds = shareCacheLocalTtlSeconds > 0 ? shareCacheLocalTtlSeconds : 60;
+        }
+
+        public ShareGovernance(
+                int verifyCodeMaxAttemptsPerMin,
+                boolean dlpScanEnabled,
+                double dlpEntropyThreshold,
+                List<String> dlpBlockedPrefixes
+        ) {
+            this(
+                    verifyCodeMaxAttemptsPerMin,
+                    dlpScanEnabled,
+                    dlpEntropyThreshold,
+                    dlpBlockedPrefixes,
+                    DEFAULT_SENSITIVE_KEYWORDS,
+                    true,
+                    60
+            );
         }
 
         public static ShareGovernance defaults() {
-            return new ShareGovernance(5, true, 4.2d, List.of("AKIA", "LTAI", "sk-"));
+            return new ShareGovernance(
+                    5,
+                    true,
+                    4.2d,
+                    DEFAULT_BLOCKED_PREFIXES,
+                    DEFAULT_SENSITIVE_KEYWORDS,
+                    true,
+                    60
+            );
         }
     }
 

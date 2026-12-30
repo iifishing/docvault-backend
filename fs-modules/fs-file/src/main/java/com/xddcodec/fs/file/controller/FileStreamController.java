@@ -2,6 +2,7 @@ package com.xddcodec.fs.file.controller;
 
 import com.xddcodec.fs.file.domain.FileInfo;
 import com.xddcodec.fs.file.preview.ArchiveFilePreviewService;
+import com.xddcodec.fs.file.preview.PreviewConversionCacheService;
 import com.xddcodec.fs.file.service.FileInfoService;
 import com.xddcodec.fs.framework.common.enums.FileTypeEnum;
 import com.xddcodec.fs.framework.preview.config.FilePreviewConfig;
@@ -46,6 +47,7 @@ public class FileStreamController {
     private final FilePreviewConfig previewConfig;
     private final PreviewStrategyManager strategyManager;
     private final ArchiveFilePreviewService archiveFilePreviewService;
+    private final PreviewConversionCacheService previewConversionCacheService;
 
     private static final Pattern RANGE_PATTERN = Pattern.compile("bytes=(\\d*)-(\\d*)");
 
@@ -58,7 +60,13 @@ public class FileStreamController {
         if (fileInfo == null) {
             return ResponseEntity.notFound().build();
         }
+        return streamPreviewFile(fileInfo, rangeHeader);
+    }
 
+    /**
+     * 统一文件预览流入口（供内部预览与公开外链预览复用），对需转码文件走 SingleFlight + MinIO 缓存桶。
+     */
+    public ResponseEntity<StreamingResponseBody> streamPreviewFile(FileInfo fileInfo, String rangeHeader) {
         IStorageOperationService storage = storageServiceFacade
                 .getStorageService(fileInfo.getStoragePlatformSettingId());
 
@@ -67,13 +75,49 @@ public class FileStreamController {
 
         log.info("文件: {}, 类型: {}, 匹配策略: {}", fileInfo.getDisplayName(), fileType, strategy.getClass().getSimpleName());
 
-        // 修复逻辑：如果策略不支持Range（说明是转换流，如Docx转PDF），则强制走FullRequest
-        // 即使前端传了Range头也不处理，防止截断
+        if (strategy.needConvert()) {
+            return handleConvertedPreviewRequest(storage, fileInfo, strategy);
+        }
+
         if (!strategy.supportRange() || rangeHeader == null || !rangeHeader.startsWith("bytes=")) {
             return handleFullRequest(storage, fileInfo, strategy);
         }
 
         return handleRangeRequest(storage, fileInfo, strategy, rangeHeader);
+    }
+
+    private ResponseEntity<StreamingResponseBody> handleConvertedPreviewRequest(
+            IStorageOperationService storage, FileInfo fileInfo, PreviewStrategy strategy) {
+        String responseExtension = strategy.getResponseExtension(fileInfo.getSuffix());
+        byte[] convertedBytes = previewConversionCacheService.getOrConvert(
+                fileInfo,
+                responseExtension,
+                () -> {
+                    InputStream sourceStream = storage.getFileStream(fileInfo.getObjectKey());
+                    try {
+                        return strategy.processStream(sourceStream, fileInfo.getSuffix());
+                    } catch (RuntimeException ex) {
+                        try {
+                            sourceStream.close();
+                        } catch (IOException ignored) {
+                        }
+                        throw ex;
+                    }
+                }
+        );
+
+        StreamingResponseBody stream = outputStream -> {
+            try (InputStream in = new ByteArrayInputStream(convertedBytes)) {
+                copyStream(in, outputStream);
+            } catch (IOException e) {
+                log.debug("缓存转换流传输中断: {}", fileInfo.getDisplayName());
+            }
+        };
+
+        HttpHeaders headers = buildHeaders(fileInfo, strategy, convertedBytes.length, false);
+        headers.setContentLength(convertedBytes.length);
+        headers.setCacheControl("public, max-age=86400");
+        return ResponseEntity.ok().headers(headers).body(stream);
     }
 
     private ResponseEntity<StreamingResponseBody> handleFullRequest(

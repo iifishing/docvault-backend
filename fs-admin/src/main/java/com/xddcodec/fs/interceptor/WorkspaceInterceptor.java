@@ -14,6 +14,7 @@ import org.springframework.web.servlet.HandlerInterceptor;
 
 import java.io.IOException;
 import java.util.Set;
+import java.util.regex.Pattern;
 
 /**
  * 工作空间拦截器 - 从请求头或请求参数提取工作空间ID并验证成员身份
@@ -31,6 +32,11 @@ import java.util.Set;
 public class WorkspaceInterceptor implements HandlerInterceptor {
 
     private final SysWorkspaceMemberMapper memberMapper;
+
+    // 公开外链分享路径（匿名访客无需 X-Workspace-Id，注意严格排除 /pages, /create, /cancels, /clears, /dlp/scan, /{id} 管理详情）
+    private static final Pattern PUBLIC_SHARE_PATTERN = Pattern.compile(
+            "^/apis/share/(verify/code|[^/]+/(info|items|download/[^/]+|preview/[^/]+|folder-download/tasks/.*))$"
+    );
 
     // 不需要工作空间上下文的白名单
     private static final Set<String> WHITELIST = Set.of(
@@ -54,7 +60,7 @@ public class WorkspaceInterceptor implements HandlerInterceptor {
         String path = req.getRequestURI();
 
         // 白名单直接放行
-        if (WHITELIST.stream().anyMatch(path::startsWith)) {
+        if (WHITELIST.stream().anyMatch(path::startsWith) || isPublicSharePath(path)) {
             return true;
         }
 
@@ -102,5 +108,12 @@ public class WorkspaceInterceptor implements HandlerInterceptor {
     public void afterCompletion(HttpServletRequest request, HttpServletResponse response, Object handler, Exception ex) {
         // 清除工作空间上下文
         WorkspaceContext.clear();
+    }
+
+    static boolean isPublicSharePath(String path) {
+        if (path == null || !path.startsWith("/apis/share/")) {
+            return false;
+        }
+        return PUBLIC_SHARE_PATTERN.matcher(path).matches();
     }
 }
