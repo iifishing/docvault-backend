@@ -62,6 +62,13 @@ public record DocVaultGovernanceProperties(
                   vectorWeight: 0.6
                   semanticCacheThreshold: 0.92
                   llmDegradeToKeywordOnly: false
+                  rrfK: 60
+                  topK: 5
+                  candidateMultiplier: 4
+                  semanticCacheEnabled: true
+                  semanticCacheTtlSeconds: 3600
+                  queryRewriteEnabled: true
+                  maxSubQueries: 3
                 pipeline:
                   outboxBatchSize: 50
                   outboxPollIntervalMs: 1000
@@ -159,10 +166,43 @@ public record DocVaultGovernanceProperties(
             double bm25Weight,
             double vectorWeight,
             double semanticCacheThreshold,
-            boolean llmDegradeToKeywordOnly
+            boolean llmDegradeToKeywordOnly,
+            int rrfK,
+            int topK,
+            int candidateMultiplier,
+            boolean semanticCacheEnabled,
+            int semanticCacheTtlSeconds,
+            boolean queryRewriteEnabled,
+            int maxSubQueries
     ) {
+        public RagGovernance {
+            bm25Weight = bm25Weight >= 0.0d ? bm25Weight : 0.4d;
+            vectorWeight = vectorWeight >= 0.0d ? vectorWeight : 0.6d;
+            if (bm25Weight + vectorWeight <= 0.0d) {
+                bm25Weight = 0.4d;
+                vectorWeight = 0.6d;
+            }
+            semanticCacheThreshold = (semanticCacheThreshold >= 0.70d && semanticCacheThreshold <= 0.999d)
+                    ? semanticCacheThreshold : 0.92d;
+            rrfK = (rrfK >= 1 && rrfK <= 500) ? rrfK : 60;
+            topK = (topK >= 1 && topK <= 50) ? topK : 5;
+            candidateMultiplier = (candidateMultiplier >= 1 && candidateMultiplier <= 20) ? candidateMultiplier : 4;
+            semanticCacheTtlSeconds = semanticCacheTtlSeconds >= 30 ? semanticCacheTtlSeconds : 3600;
+            maxSubQueries = (maxSubQueries >= 1 && maxSubQueries <= 5) ? maxSubQueries : 3;
+        }
+
+        public RagGovernance(
+                double bm25Weight,
+                double vectorWeight,
+                double semanticCacheThreshold,
+                boolean llmDegradeToKeywordOnly
+        ) {
+            this(bm25Weight, vectorWeight, semanticCacheThreshold, llmDegradeToKeywordOnly,
+                    60, 5, 4, true, 3600, true, 3);
+        }
+
         public static RagGovernance defaults() {
-            return new RagGovernance(0.4d, 0.6d, 0.92d, false);
+            return new RagGovernance(0.4d, 0.6d, 0.92d, false, 60, 5, 4, true, 3600, true, 3);
         }
     }
 

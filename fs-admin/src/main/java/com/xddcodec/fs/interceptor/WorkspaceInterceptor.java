@@ -5,6 +5,7 @@ import com.xddcodec.fs.framework.common.constant.CommonConstant;
 import com.xddcodec.fs.framework.common.context.WorkspaceContext;
 import com.xddcodec.fs.system.mapper.SysWorkspaceMemberMapper;
 import com.xddcodec.fs.system.domain.SysWorkspaceMember;
+import jakarta.servlet.DispatcherType;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import lombok.RequiredArgsConstructor;
@@ -57,6 +58,9 @@ public class WorkspaceInterceptor implements HandlerInterceptor {
 
     @Override
     public boolean preHandle(HttpServletRequest req, HttpServletResponse res, Object handler) throws IOException {
+        if (req.getDispatcherType() == DispatcherType.ASYNC) {
+            return true;
+        }
         String path = req.getRequestURI();
 
         // 白名单直接放行

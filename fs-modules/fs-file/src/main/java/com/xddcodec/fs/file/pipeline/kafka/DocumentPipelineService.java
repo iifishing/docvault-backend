@@ -15,6 +15,7 @@ import com.xddcodec.fs.file.pipeline.parser.ChildChunk;
 import com.xddcodec.fs.file.pipeline.parser.MultiFormatDocumentParser;
 import com.xddcodec.fs.file.pipeline.parser.ParentChildChunker;
 import com.xddcodec.fs.file.pipeline.parser.ParsedDocument;
+import com.xddcodec.fs.file.rag.service.VersionAwareSemanticCacheService;
 import com.xddcodec.fs.file.service.FileInfoService;
 import com.xddcodec.fs.framework.nacos.DocVaultDynamicConfigManager;
 import com.xddcodec.fs.framework.nacos.DocVaultGovernanceProperties;
@@ -60,6 +61,7 @@ public class DocumentPipelineService {
     private final ElasticsearchRestGateway esGateway;
     private final OutboxEventService outboxEventService;
     private final ObjectProvider<DocVaultDynamicConfigManager> dynamicConfigManagerProvider;
+    private final ObjectProvider<VersionAwareSemanticCacheService> semanticCacheServiceProvider;
     private final ObjectMapper objectMapper;
 
     public void handleDocumentEvent(DocumentEventTypes.DocumentEventPayload payload) throws Exception {
@@ -69,18 +71,22 @@ public class DocumentPipelineService {
         String eventType = payload.eventType();
         if (DocumentEventTypes.FILE_PERMANENTLY_DELETED.equals(eventType)) {
             esGateway.deleteByFileId(payload.fileId(), true);
+            invalidateSemanticCache(payload.workspaceId(), payload.fileId());
             return;
         }
         if (DocumentEventTypes.FILE_DELETED.equals(eventType)) {
             esGateway.updateFileLifecycleMetadata(payload.fileId(), null, null, true);
+            invalidateSemanticCache(payload.workspaceId(), payload.fileId());
             return;
         }
         if (DocumentEventTypes.FILE_RESTORED.equals(eventType)) {
             esGateway.updateFileLifecycleMetadata(payload.fileId(), null, null, false);
+            invalidateSemanticCache(payload.workspaceId(), payload.fileId());
             return;
         }
         if (DocumentEventTypes.FILE_METADATA_UPDATED.equals(eventType)) {
             esGateway.updateFileLifecycleMetadata(payload.fileId(), payload.fileName(), payload.treePath(), payload.isDeleted());
+            invalidateSemanticCache(payload.workspaceId(), payload.fileId());
             return;
         }
 
@@ -159,6 +165,8 @@ public class DocumentPipelineService {
 
         // 写入 ES 双索引（先删旧再 Bulk，确保幂等与即刻可查）
         esGateway.indexDocumentChunks(file.getId(), chunking.parentChunks(), embeddedChildren, true);
+        // 源文档新版本/重解析入库后立即失效语义缓存，防止继续返回旧版答案
+        invalidateSemanticCache(file.getWorkspaceId(), file.getId());
 
         // 同事务落盘 file_document_meta + file_info.parse_status=INDEXED + (收集箱触发查重事件)
         persistIndexOutcome(file, payload, parsed, chunking.parentChunks().size(), embeddedChildren.size(), simhash, bands, catalog, gov);
@@ -279,6 +287,13 @@ public class DocumentPipelineService {
                 out.write(buf, 0, n);
             }
             return out.toByteArray();
+        }
+    }
+
+    private void invalidateSemanticCache(String workspaceId, String fileId) {
+        VersionAwareSemanticCacheService cacheService = semanticCacheServiceProvider.getIfAvailable();
+        if (cacheService != null && workspaceId != null && !workspaceId.isBlank() && fileId != null && !fileId.isBlank()) {
+            cacheService.invalidateByFileId(workspaceId, fileId);
         }
     }
 

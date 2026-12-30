@@ -11,6 +11,7 @@ import com.mybatisflex.core.update.UpdateChain;
 import com.xddcodec.fs.file.domain.FileInfo;
 import com.xddcodec.fs.file.pipeline.outbox.DocumentEventTypes;
 import com.xddcodec.fs.file.pipeline.outbox.OutboxEventService;
+import com.xddcodec.fs.file.rag.service.VersionAwareSemanticCacheService;
 import com.xddcodec.fs.file.domain.qry.FileRecycleQry;
 import com.xddcodec.fs.file.domain.table.FileInfoTableDef;
 import com.xddcodec.fs.file.domain.vo.FileRecycleVO;
@@ -64,6 +65,9 @@ public class FileRecycleServiceImpl implements FileRecycleService {
 
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     private OutboxEventService outboxEventService;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private VersionAwareSemanticCacheService semanticCacheService;
 
     @Override
     public PageResult<FileRecycleVO> getRecyclePages(FileRecycleQry qry) {
@@ -146,7 +150,7 @@ public class FileRecycleServiceImpl implements FileRecycleService {
             restoreScope = restoreScope.or(FILE_INFO.TREE_PATH.likeRaw(prefix + "%"));
         }
 
-        List<FileInfo> filesToRestore = outboxEventService == null ? List.of() : fileInfoService.list(new QueryWrapper()
+        List<FileInfo> filesToRestore = (outboxEventService == null && semanticCacheService == null) ? List.of() : fileInfoService.list(new QueryWrapper()
                 .where(FILE_INFO.WORKSPACE_ID.eq(workspaceId))
                 .and(FILE_INFO.IS_DELETED.eq(true))
                 .and(FILE_INFO.IS_DIR.eq(false))
@@ -164,6 +168,11 @@ public class FileRecycleServiceImpl implements FileRecycleService {
             for (FileInfo restored : filesToRestore) {
                 restored.setIsDeleted(false);
                 outboxEventService.enqueueFileLifecycleEvent(restored, DocumentEventTypes.FILE_RESTORED);
+            }
+        }
+        if (semanticCacheService != null) {
+            for (FileInfo restored : filesToRestore) {
+                semanticCacheService.invalidateByFileId(workspaceId, restored.getId());
             }
         }
 
@@ -228,10 +237,15 @@ public class FileRecycleServiceImpl implements FileRecycleService {
 
         fileInfoService.removeByIds(allFileIds);
 
-        if (outboxEventService != null) {
+        if (outboxEventService != null || semanticCacheService != null) {
             for (FileInfo removed : allFiles) {
                 if (!Boolean.TRUE.equals(removed.getIsDir())) {
-                    outboxEventService.enqueueFileLifecycleEvent(removed, DocumentEventTypes.FILE_PERMANENTLY_DELETED);
+                    if (outboxEventService != null) {
+                        outboxEventService.enqueueFileLifecycleEvent(removed, DocumentEventTypes.FILE_PERMANENTLY_DELETED);
+                    }
+                    if (semanticCacheService != null) {
+                        semanticCacheService.invalidateByFileId(workspaceId, removed.getId());
+                    }
                 }
             }
         }
