@@ -55,9 +55,9 @@ public class MybatisFlexAutoConfigure implements ConfigurationCustomizer, MyBati
     @Override
     public void customize(FlexConfiguration configuration) {
         //mybatis实现的打印详细sql及返回结果到控制台，便于调试
-        if (sqlPrint) {
-            configuration.setLogImpl(StdOutImpl.class);
-        }
+//        if (sqlPrint) {
+//            configuration.setLogImpl(StdOutImpl.class);
+//        }
     }
 
     /**
@@ -76,8 +76,16 @@ public class MybatisFlexAutoConfigure implements ConfigurationCustomizer, MyBati
             // 开启sql打印默认会开启sql审计
             AuditManager.setAuditEnable(true);
             //设置 SQL 审计收集器
-            MessageCollector collector = new ConsoleMessageCollector();
-            AuditManager.setMessageCollector(collector);
+//            MessageCollector collector = new ConsoleMessageCollector();
+//            AuditManager.setMessageCollector(collector);
+            // 用 SLF4J 替代 ConsoleMessageCollector，统一走 Logback 格式与颜色
+            AuditManager.setMessageCollector(message -> {
+                if (message.getElapsedTime() > 500) {
+                    log.warn("[慢SQL {} ms] {}", message.getElapsedTime(), message.getFullSql());
+                } else {
+                    log.info("[SQL {} ms] {}", message.getElapsedTime(), message.getFullSql());
+                }
+            });
         }
     }
 }
